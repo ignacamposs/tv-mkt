@@ -57,8 +57,7 @@ export default function DashboardPage() {
   const [selectedChannelId, setSelectedChannelId] = useState<string>('');
 
   // Reloj para telemetría en vivo
-  const [nowTs, setNowTs] = useState<number>(() => Date.now());
-
+  const [nowTs, setNowTs] = useState<number>(0);
   // Alta de comercio (Agencia)
   const [newClientName, setNewClientName] = useState<string>('');
   const [newClientEmail, setNewClientEmail] = useState<string>('');
