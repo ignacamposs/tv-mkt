@@ -1,208 +1,139 @@
 'use client';
 
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   signOut,
-  createUserWithEmailAndPassword,
+  User,
 } from 'firebase/auth';
 import {
-  collection,
-  doc,
-  onSnapshot,
   addDoc,
-  updateDoc,
+  collection,
   deleteDoc,
-  getDocs,
-  query,
-  where,
-  setDoc,
+  doc,
   getDoc,
+  onSnapshot,
+  setDoc,
+  updateDoc,
 } from 'firebase/firestore';
-import { auth, secondaryAuth, db } from '../../lib/firebase';
+import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { auth, db, storage } from '../../lib/firebase';
+import { CALLER_THEMES } from '../../lib/callerThemes';
 import {
   Channel,
   ClientAccount,
   MediaItem,
+  MediaType,
   Screen,
+  ScreenCommand,
   ScreenRotation,
   UserProfile,
 } from '../../types/signage';
 
-type ScreenWithMeta = Screen & {
-  id: string;
-  lastSeen?: unknown;
-  status?: string;
-  currentStatus?: string;
-  cachedCount?: number;
-};
-
-type AgencyTab = 'live' | 'editor' | 'clients';
-
 function extractYoutubeId(url: string): string | null {
   const regExp =
-    /(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/|v\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
+    /(?:youtube\.com\/(?:[^/]+\/.+\/|(?:v|e(?:mbed)?|shorts)\/|.*[?&]v=)|youtu\.be\/)([^"&?/\s]{11})/;
   const match = url.match(regExp);
   return match ? match[1] : null;
 }
 
-function getTimestampMillis(value: unknown): number {
-  if (!value) return 0;
-  if (typeof value === 'number') return value;
-  if (
-    typeof value === 'object' &&
-    value !== null &&
-    'toMillis' in value &&
-    typeof (value as { toMillis: () => number }).toMillis === 'function'
-  ) {
-    return (value as { toMillis: () => number }).toMillis();
-  }
-  return 0;
-}
-
-function formatRelativeTime(lastSeenMs: number, nowMs: number): string {
-  if (!lastSeenMs || !nowMs) return 'Sin conexión';
-  const diffSec = Math.max(0, Math.floor((nowMs - lastSeenMs) / 1000));
-  if (diffSec < 60) return `Hace ${diffSec}s`;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `Hace ${diffMin}m`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `Hace ${diffHr}h`;
-  return `Hace ${Math.floor(diffHr / 24)}d`;
-}
-
-function resolveLiveItemForScreen(
-  scr: ScreenWithMeta,
-  channel: Channel | undefined,
-  nowMs: number
-): MediaItem | null {
-  if (!channel || !channel.items || channel.items.length === 0) return null;
-  const sorted = [...channel.items].sort((a, b) => a.order - b.order);
-
-  if (scr.telemetry?.currentItemId) {
-    const byId = sorted.find((i) => i.id === scr.telemetry?.currentItemId);
-    if (byId) return byId;
-  }
-
-  if (scr.telemetry?.currentItemTitle) {
-    const byTitle = sorted.find((i) => i.title === scr.telemetry?.currentItemTitle);
-    if (byTitle) return byTitle;
-  }
-
-  const totalDurationSec = sorted.reduce(
-    (acc, item) => acc + Math.max(item.duration || 10, 2),
-    0
-  );
-  if (totalDurationSec <= 0 || nowMs <= 0) return sorted[0];
-
-  const elapsedSec = Math.floor(nowMs / 1000) % totalDurationSec;
-  let cursor = 0;
-  for (const item of sorted) {
-    const dur = Math.max(item.duration || 10, 2);
-    if (elapsedSec < cursor + dur) {
-      return item;
-    }
-    cursor += dur;
-  }
-  return sorted[0];
-}
-
 export default function DashboardPage() {
-  // Sesión y Rol (Agencia vs Comercio)
-  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  // Autenticación y perfil de rol
+  const [authUser, setAuthUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [loginEmail, setLoginEmail] = useState<string>('');
   const [loginPassword, setLoginPassword] = useState<string>('');
+  const [loginError, setLoginError] = useState<string>('');
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
 
-  // Navegación y filtros Master Agencia
-  const [agencyTab, setAgencyTab] = useState<AgencyTab>('live');
-  const [liveSearch, setLiveSearch] = useState<string>('');
-  const [liveStatusFilter, setLiveStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
-
-  // Gestión de Comercios (Solo Agencia)
+  // Datos principales
   const [clients, setClients] = useState<ClientAccount[]>([]);
-  const [clientFilterId, setClientFilterId] = useState<string>('all');
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [screens, setScreens] = useState<Screen[]>([]);
+  const [activeTab, setActiveTab] = useState<'control' | 'editor' | 'clients'>('control');
+  const [selectedClientFilter, setSelectedClientFilter] = useState<string>('all');
+  const [selectedChannelId, setSelectedChannelId] = useState<string>('');
+
+  // Reloj para telemetría en vivo
+  const [nowTs, setNowTs] = useState<number>(() => Date.now());
+
+  // Alta de comercio (Agencia)
   const [newClientName, setNewClientName] = useState<string>('');
   const [newClientEmail, setNewClientEmail] = useState<string>('');
-  const [newClientPassword, setNewClientPassword] = useState<string>('');
-  const [isCreatingClient, setIsCreatingClient] = useState<boolean>(false);
 
-  // Canales y programación
-  const [channels, setChannels] = useState<Channel[]>([]);
-  const [selectedChannelId, setSelectedChannelId] = useState<string>('');
+  // Alta de canal
   const [newChannelName, setNewChannelName] = useState<string>('');
   const [newChannelClientId, setNewChannelClientId] = useState<string>('');
-  const [draftItems, setDraftItems] = useState<MediaItem[]>([]);
-  const [hasChanges, setHasChanges] = useState<boolean>(false);
-  const [isPublishing, setIsPublishing] = useState<boolean>(false);
 
-  // Formulario de nuevo contenido
-  const [itemTitle, setItemTitle] = useState<string>('');
-  const [itemType, setItemType] = useState<'image' | 'video' | 'youtube'>('image');
-  const [itemUrl, setItemUrl] = useState<string>('');
-  const [itemDuration, setItemDuration] = useState<number>(10);
-  const [isUploading, setIsUploading] = useState<boolean>(false);
+  // Alta de anuncio / pauta
+  const [mediaTitle, setMediaTitle] = useState<string>('');
+  const [mediaType, setMediaType] = useState<MediaType>('image');
+  const [mediaUrl, setMediaUrl] = useState<string>('');
+  const [mediaDuration, setMediaDuration] = useState<number>(10);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Simulador / Vista Previa en Vivo
-  const [previewAspect, setPreviewAspect] = useState<'16:9' | '9:16'>('16:9');
-  const [previewPlaying, setPreviewPlaying] = useState<boolean>(true);
+  // Vinculación de pantalla
+  const [pairCodeInput, setPairCodeInput] = useState<string>('');
+  const [pairNameInput, setPairNameInput] = useState<string>('');
+  const [pairClientIdInput, setPairClientIdInput] = useState<string>('');
+
+  // Simulador / Vista previa
+  const [previewOrientation, setPreviewOrientation] = useState<'16:9' | '9:16'>('16:9');
   const [previewIndex, setPreviewIndex] = useState<number>(0);
-  const [previewElapsedMs, setPreviewElapsedMs] = useState<number>(0);
-  const [outgoingPreviewItem, setOutgoingPreviewItem] = useState<MediaItem | null>(null);
-  const [outgoingPreviewFading, setOutgoingPreviewFading] = useState<boolean>(false);
-  const lastPreviewItemRef = useRef<MediaItem | null>(null);
+  const [previewPaused, setPreviewPaused] = useState<boolean>(false);
 
-  // Pantallas vinculadas
-  const [screens, setScreens] = useState<ScreenWithMeta[]>([]);
-  const [pairingCode, setPairingCode] = useState<string>('');
-  const [newScreenName, setNewScreenName] = useState<string>('');
-  const [newScreenClientId, setNewScreenClientId] = useState<string>('');
-  const [isPairing, setIsPairing] = useState<boolean>(false);
-
-  // Feedback y reloj seguro para Next.js 16
-  const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [now, setNow] = useState<number>(0);
-
+  // Notificaciones
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const showToast = (type: 'ok' | 'err', text: string) => {
-    setFeedbackMsg({ type, text });
-    setTimeout(() => setFeedbackMsg(null), 4500);
+    setToast({ type, text });
+    setTimeout(() => setToast(null), 3500);
   };
 
   useEffect(() => {
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 5000);
-    return () => clearInterval(timer);
+    const interval = setInterval(() => setNowTs(Date.now()), 5000);
+    return () => clearInterval(interval);
   }, []);
 
-  // Escuchar sesión de Firebase Auth y resolver perfil
+  // Escuchar sesión de Firebase Auth y resolver rol (Agencia vs Comercio)
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (!firebaseUser) {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      if (!user) {
         setProfile(null);
         setAuthLoading(false);
         return;
       }
 
       try {
-        const userRef = doc(db, 'users', firebaseUser.uid);
-        const snap = await getDoc(userRef);
+        const userRef = doc(db, 'users', user.uid);
+        const userSnap = await getDoc(userRef);
 
-        if (snap.exists()) {
-          setProfile(snap.data() as UserProfile);
+        if (userSnap.exists()) {
+          const data = userSnap.data() as UserProfile;
+          setProfile({ ...data, uid: user.uid });
+          if (data.role === 'client' && data.clientId) {
+            setSelectedClientFilter(data.clientId);
+          }
         } else {
-          const agencyProfile: UserProfile = {
-            uid: firebaseUser.uid,
-            email: firebaseUser.email || '',
+          // Primer usuario administrador entra como Agencia Master
+          const defaultProfile: UserProfile = {
+            uid: user.uid,
+            email: user.email || '',
             role: 'agency',
-            name: 'Agencia Principal',
+            name: 'Agencia Master',
           };
-          await setDoc(userRef, agencyProfile);
-          setProfile(agencyProfile);
+          await setDoc(userRef, defaultProfile);
+          setProfile(defaultProfile);
         }
       } catch {
-        showToast('err', 'Error al cargar el perfil de usuario');
+        setProfile({
+          uid: user.uid,
+          email: user.email || '',
+          role: 'agency',
+        });
       } finally {
         setAuthLoading(false);
       }
@@ -211,149 +142,106 @@ export default function DashboardPage() {
     return () => unsub();
   }, []);
 
-  // Suscripción a Comercios (Solo para Agencia)
+  // Suscripción en tiempo real a Comercios, Canales y Pantallas
   useEffect(() => {
-    if (!profile || profile.role !== 'agency') {
-      setClients([]);
-      return;
-    }
+    if (!authUser || !profile) return;
 
-    const unsub = onSnapshot(collection(db, 'clients'), (snapshot) => {
-      const list: ClientAccount[] = snapshot.docs.map((d) => ({
-        ...(d.data() as ClientAccount),
+    const unsubClients = onSnapshot(collection(db, 'clients'), (snap) => {
+      const list = snap.docs.map((d) => ({
+        ...(d.data() as Omit<ClientAccount, 'id'>),
         id: d.id,
       }));
       setClients(list);
     });
 
-    return () => unsub();
-  }, [profile]);
-
-  // Suscripción en tiempo real a canales
-  useEffect(() => {
-    if (!profile) return;
-
-    const unsub = onSnapshot(collection(db, 'channels'), (snapshot) => {
-      let list: Channel[] = snapshot.docs.map((d) => ({
-        ...(d.data() as Channel),
+    const unsubChannels = onSnapshot(collection(db, 'channels'), (snap) => {
+      const list = snap.docs.map((d) => ({
+        ...(d.data() as Omit<Channel, 'id'>),
         id: d.id,
       }));
-
-      if (profile.role === 'client') {
-        list = list.filter((c) => c.clientId === profile.clientId);
-      }
-
       setChannels(list);
-
-      if (list.length > 0) {
-        setSelectedChannelId((prev) => {
-          if (prev && list.some((c) => c.id === prev)) return prev;
-          return list[0].id;
-        });
-      } else {
-        setSelectedChannelId('');
-      }
     });
 
-    return () => unsub();
-  }, [profile]);
-
-  // Sincronizar items del canal seleccionado cuando no hay ediciones pendientes
-  useEffect(() => {
-    if (!selectedChannelId) {
-      setDraftItems([]);
-      return;
-    }
-    const current = channels.find((c) => c.id === selectedChannelId);
-    if (current && !hasChanges) {
-      const sorted = [...(current.items || [])].sort((a, b) => a.order - b.order);
-      setDraftItems(sorted);
-    }
-  }, [selectedChannelId, channels, hasChanges]);
-
-  // Suscripción en tiempo real a pantallas
-  useEffect(() => {
-    if (!profile) return;
-
-    const unsub = onSnapshot(collection(db, 'screens'), (snapshot) => {
-      let list: ScreenWithMeta[] = snapshot.docs
-        .map((d) => ({
-          ...(d.data() as Screen),
-          id: d.id,
-        }))
-        .filter((s) => s.isPaired);
-
-      if (profile.role === 'client') {
-        list = list.filter((s) => s.clientId === profile.clientId);
-      }
-
+    const unsubScreens = onSnapshot(collection(db, 'screens'), (snap) => {
+      const list = snap.docs.map((d) => ({
+        ...(d.data() as Omit<Screen, 'id'>),
+        id: d.id,
+      }));
       setScreens(list);
     });
 
-    return () => unsub();
-  }, [profile]);
+    return () => {
+      unsubClients();
+      unsubChannels();
+      unsubScreens();
+    };
+  }, [authUser, profile]);
 
-  // Lógica del Loop y barra de progreso en Vista Previa
-  const safePreviewIndex = draftItems.length > 0 ? previewIndex % draftItems.length : 0;
-  const activePreviewItem = draftItems[safePreviewIndex] || null;
-  const activePreviewDurationMs = Math.max(activePreviewItem?.duration || 10, 2) * 1000;
+  const isAgency = profile?.role === 'agency';
 
-  useEffect(() => {
-    setPreviewElapsedMs(0);
-  }, [activePreviewItem?.id, selectedChannelId]);
-
-  useEffect(() => {
-    if (!activePreviewItem || !previewPlaying || draftItems.length === 0) return;
-
-    const tick = 100;
-    const interval = setInterval(() => {
-      setPreviewElapsedMs((prev) => {
-        if (prev + tick >= activePreviewDurationMs) {
-          setPreviewIndex((idx) => (idx + 1) % draftItems.length);
-          return 0;
-        }
-        return prev + tick;
-      });
-    }, tick);
-
-    return () => clearInterval(interval);
-  }, [activePreviewItem, activePreviewDurationMs, previewPlaying, draftItems.length]);
-
-  // Transición suave (Crossfade 0.5s) en Vista Previa
-  useEffect(() => {
-    const prev = lastPreviewItemRef.current;
-    if (prev && activePreviewItem && prev.id !== activePreviewItem.id) {
-      setOutgoingPreviewItem(prev);
-      setOutgoingPreviewFading(false);
-
-      const raf = requestAnimationFrame(() => {
-        setOutgoingPreviewFading(true);
-      });
-      const cleanupTimer = setTimeout(() => {
-        setOutgoingPreviewItem(null);
-        setOutgoingPreviewFading(false);
-      }, 520);
-
-      lastPreviewItemRef.current = activePreviewItem;
-      return () => {
-        cancelAnimationFrame(raf);
-        clearTimeout(cleanupTimer);
-      };
+  // Filtrado por rol o comercio seleccionado
+  const visibleChannels = useMemo(() => {
+    if (!isAgency && profile?.clientId) {
+      return channels.filter((c) => c.clientId === profile.clientId);
     }
+    if (selectedClientFilter !== 'all') {
+      return channels.filter((c) => c.clientId === selectedClientFilter);
+    }
+    return channels;
+  }, [channels, isAgency, profile?.clientId, selectedClientFilter]);
 
-    lastPreviewItemRef.current = activePreviewItem;
-  }, [activePreviewItem]);
+  const visibleScreens = useMemo(() => {
+    const pairedOnly = screens.filter((s) => s.isPaired);
+    if (!isAgency && profile?.clientId) {
+      return pairedOnly.filter((s) => s.clientId === profile.clientId);
+    }
+    if (selectedClientFilter !== 'all') {
+      return pairedOnly.filter((s) => s.clientId === selectedClientFilter);
+    }
+    return pairedOnly;
+  }, [screens, isAgency, profile?.clientId, selectedClientFilter]);
 
-  // Handlers de Autenticación
+  // Seleccionar primer canal automáticamente
+  useEffect(() => {
+    if (visibleChannels.length === 0) {
+      setSelectedChannelId('');
+      return;
+    }
+    if (!visibleChannels.some((c) => c.id === selectedChannelId)) {
+      setSelectedChannelId(visibleChannels[0].id);
+    }
+  }, [visibleChannels, selectedChannelId]);
+
+  const activeChannel = useMemo(
+    () => visibleChannels.find((c) => c.id === selectedChannelId) || null,
+    [visibleChannels, selectedChannelId]
+  );
+
+  const sortedItems = useMemo(() => {
+    if (!activeChannel?.items) return [];
+    return [...activeChannel.items].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  }, [activeChannel]);
+
+  // Avance automático del simulador de vista previa
+  useEffect(() => {
+    if (previewPaused || sortedItems.length <= 1) return;
+    const current = sortedItems[previewIndex % sortedItems.length];
+    const ms = Math.max(3, Number(current?.duration) || 8) * 1000;
+    const timer = setTimeout(() => {
+      setPreviewIndex((prev) => (prev + 1) % sortedItems.length);
+    }, ms);
+    return () => clearTimeout(timer);
+  }, [previewPaused, sortedItems, previewIndex]);
+
+  // Login / Logout
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!loginEmail.trim() || !loginPassword.trim()) return;
+    setLoginError('');
     setIsLoggingIn(true);
     try {
       await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
-      setLoginPassword('');
     } catch {
-      showToast('err', 'Correo o contraseña incorrectos');
+      setLoginError('Correo o contraseña incorrectos.');
     } finally {
       setIsLoggingIn(false);
     }
@@ -361,420 +249,288 @@ export default function DashboardPage() {
 
   const handleLogout = async () => {
     await signOut(auth);
-    setHasChanges(false);
-    setSelectedChannelId('');
   };
 
-  // Crear subcuenta de Comercio (Solo Agencia)
-  const handleCreateClientAccount = async (e: React.FormEvent) => {
+  // Crear Comercio
+  const handleCreateClient = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (profile?.role !== 'agency') return;
-    if (!newClientName.trim() || !newClientEmail.trim() || newClientPassword.length < 6) {
-      showToast('err', 'Completá nombre, correo y una clave de al menos 6 caracteres');
-      return;
-    }
-
-    setIsCreatingClient(true);
+    if (!newClientName.trim() || !authUser) return;
     try {
-      const cred = await createUserWithEmailAndPassword(
-        secondaryAuth,
-        newClientEmail.trim(),
-        newClientPassword
-      );
-      const clientUid = cred.user.uid;
-      await signOut(secondaryAuth);
-
-      const clientDoc = await addDoc(collection(db, 'clients'), {
+      const docRef = await addDoc(collection(db, 'clients'), {
         name: newClientName.trim(),
-        email: newClientEmail.trim(),
-        ownerUid: clientUid,
+        email: newClientEmail.trim().toLowerCase(),
+        ownerUid: authUser.uid,
         active: true,
         createdAt: Date.now(),
       });
-
-      const clientUserProfile: UserProfile = {
-        uid: clientUid,
-        email: newClientEmail.trim(),
-        role: 'client',
-        clientId: clientDoc.id,
-        name: newClientName.trim(),
-      };
-      await setDoc(doc(db, 'users', clientUid), clientUserProfile);
-
-      await addDoc(collection(db, 'channels'), {
-        name: `Programación - ${newClientName.trim()}`,
-        items: [],
-        clientId: clientDoc.id,
-      });
-
       setNewClientName('');
       setNewClientEmail('');
-      setNewClientPassword('');
-      showToast('ok', 'Comercio creado con su acceso y canal propios');
-    } catch (err: unknown) {
-      const msg =
-        err instanceof Error && err.message.includes('email-already-in-use')
-          ? 'Ese correo ya está registrado en el sistema'
-          : 'Error al crear la cuenta del comercio';
-      showToast('err', msg);
-    } finally {
-      setIsCreatingClient(false);
+      setSelectedClientFilter(docRef.id);
+      showToast('ok', 'Comercio creado correctamente');
+    } catch {
+      showToast('err', 'Error al crear el comercio');
     }
   };
 
-  // Canales
+  // Crear Canal
   const handleCreateChannel = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newChannelName.trim() || !profile) return;
-
-    const assignedClientId =
-      profile.role === 'client' ? profile.clientId || '' : newChannelClientId;
+    if (!newChannelName.trim()) return;
+    const targetClientId = isAgency
+      ? newChannelClientId || (selectedClientFilter !== 'all' ? selectedClientFilter : '')
+      : profile?.clientId || '';
 
     try {
       const docRef = await addDoc(collection(db, 'channels'), {
         name: newChannelName.trim(),
         items: [],
-        ...(assignedClientId ? { clientId: assignedClientId } : {}),
+        clientId: targetClientId,
       });
       setNewChannelName('');
       setSelectedChannelId(docRef.id);
-      setDraftItems([]);
-      setHasChanges(false);
       showToast('ok', 'Canal creado');
     } catch {
-      showToast('err', 'Error al crear el canal');
+      showToast('err', 'No se pudo crear el canal');
     }
   };
 
-  const handleDeleteChannel = async (channelId: string) => {
-    const target = channels.find((c) => c.id === channelId);
-    if (
-      profile?.role === 'client' &&
-      target?.items?.some((item) => item.createdBy === 'agency')
-    ) {
-      showToast('err', 'No podés eliminar un canal que tiene pautas activas de la agencia');
-      return;
-    }
-
-    try {
-      await deleteDoc(doc(db, 'channels', channelId));
-      if (selectedChannelId === channelId) {
-        setSelectedChannelId('');
-        setDraftItems([]);
-        setHasChanges(false);
-      }
-      showToast('ok', 'Canal eliminado');
-    } catch {
-      showToast('err', 'Error al eliminar canal');
-    }
-  };
-
-  // Subida a Cloudinary
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Subir archivo a Firebase Storage
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-    const uploadPreset =
-      process.env.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET ||
-      process.env.NEXT_PUBLIC_CLOUDINARY_PRESET;
-
-    if (!cloudName || !uploadPreset) {
-      showToast('err', 'Faltan las variables de Cloudinary en el entorno');
-      return;
+    const isVideo = file.type.startsWith('video/');
+    setMediaType(isVideo ? 'video' : 'image');
+    if (!mediaTitle.trim()) {
+      setMediaTitle(file.name.replace(/\.[^/.]+$/, ''));
     }
 
-    setIsUploading(true);
-    try {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('upload_preset', uploadPreset);
+    const storageRef = ref(storage, `signage-media/${Date.now()}-${file.name}`);
+    const task = uploadBytesResumable(storageRef, file);
 
-      const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (!res.ok) throw new Error('Error en Cloudinary');
-      const data = await res.json();
-
-      const detectedType = file.type.startsWith('video/') ? 'video' : 'image';
-      setItemType(detectedType);
-      setItemUrl(data.secure_url);
-      if (!itemTitle.trim()) {
-        setItemTitle(file.name.replace(/\.[^/.]+$/, ''));
+    task.on(
+      'state_changed',
+      (snap) => {
+        const pct = Math.round((snap.bytesTransferred / snap.totalBytes) * 100);
+        setUploadProgress(pct);
+      },
+      () => {
+        setUploadProgress(null);
+        showToast('err', 'Error al subir el archivo');
+      },
+      async () => {
+        const downloadUrl = await getDownloadURL(task.snapshot.ref);
+        setMediaUrl(downloadUrl);
+        setUploadProgress(null);
+        showToast('ok', 'Archivo subido y listo para agregar');
       }
-      showToast('ok', 'Archivo subido listo para agregar');
-    } catch {
-      showToast('err', 'Error subiendo archivo a Cloudinary');
-    } finally {
-      setIsUploading(false);
-      e.target.value = '';
-    }
+    );
   };
 
-  const handleAddItem = (e: React.FormEvent) => {
+  // Agregar anuncio al canal activo
+  const handleAddMedia = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile) return;
-    if (!selectedChannelId) {
-      showToast('err', 'Creá o seleccioná un canal primero');
-      return;
-    }
-    if (!itemUrl.trim()) {
-      showToast('err', 'Subí un archivo o pegá una URL');
-      return;
-    }
+    if (!activeChannel || !mediaTitle.trim() || !mediaUrl.trim()) return;
 
-    let finalType = itemType;
     let ytId: string | undefined;
-
-    if (
-      itemType === 'youtube' ||
-      itemUrl.includes('youtube.com') ||
-      itemUrl.includes('youtu.be')
-    ) {
-      const extracted = extractYoutubeId(itemUrl.trim());
+    if (mediaType === 'youtube') {
+      const extracted = extractYoutubeId(mediaUrl.trim());
       if (!extracted) {
-        showToast('err', 'El enlace de YouTube no es válido');
+        showToast('err', 'Enlace de YouTube inválido');
         return;
       }
-      finalType = 'youtube';
       ytId = extracted;
     }
 
     const newItem: MediaItem = {
-      id: Date.now().toString(),
-      title: itemTitle.trim() || 'Contenido sin título',
-      type: finalType,
-      url: itemUrl.trim(),
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: mediaTitle.trim(),
+      type: mediaType,
+      url: mediaUrl.trim(),
       ...(ytId ? { youtubeId: ytId } : {}),
-      duration: Math.max(Number(itemDuration) || 10, 2),
-      order: draftItems.length,
-      createdBy: profile.role,
+      duration: Math.max(3, Number(mediaDuration) || 10),
+      order: sortedItems.length,
+      createdBy: isAgency ? 'agency' : 'client',
     };
 
-    setDraftItems((prev) => [...prev, newItem]);
-    setHasChanges(true);
-    setItemTitle('');
-    setItemUrl('');
-    setItemDuration(10);
-  };
-
-  const handleRemoveItem = (item: MediaItem) => {
-    if (profile?.role === 'client' && item.createdBy === 'agency') {
-      showToast('err', 'Este espacio está bloqueado por la agencia');
-      return;
-    }
-
-    setDraftItems((prev) =>
-      prev.filter((i) => i.id !== item.id).map((i, idx) => ({ ...i, order: idx }))
-    );
-    setHasChanges(true);
-  };
-
-  const handleMoveItem = (index: number, direction: -1 | 1) => {
-    const target = index + direction;
-    if (target < 0 || target >= draftItems.length) return;
-
-    const currentItem = draftItems[index];
-    const targetItem = draftItems[target];
-
-    if (
-      profile?.role === 'client' &&
-      (currentItem.createdBy === 'agency' || targetItem.createdBy === 'agency')
-    ) {
-      showToast('err', 'Los espacios de la agencia tienen posición fija');
-      return;
-    }
-
-    const updated = [...draftItems];
-    updated[index] = targetItem;
-    updated[target] = currentItem;
-    setDraftItems(updated.map((item, idx) => ({ ...item, order: idx })));
-    setHasChanges(true);
-  };
-
-  // Replicar un spot bloqueado de Agencia en todos los comercios (creando canal si falta)
-  const handleReplicateAgencyAdToAllClients = async (adItem: MediaItem) => {
-    if (profile?.role !== 'agency') return;
-    if (clients.length === 0) {
-      showToast('err', 'Todavía no hay comercios registrados');
-      return;
-    }
-
     try {
-      const lockedAd: MediaItem = {
-        ...adItem,
-        createdBy: 'agency',
-      };
-
-      const tasks: Promise<unknown>[] = [];
-
-      clients.forEach((client) => {
-        const clientChannels = channels.filter((c) => c.clientId === client.id);
-        if (clientChannels.length > 0) {
-          clientChannels.forEach((ch) => {
-            const existing = ch.items || [];
-            const filtered = existing.filter((i) => i.id !== lockedAd.id);
-            const merged = [lockedAd, ...filtered].map((item, idx) => ({
-              ...item,
-              order: idx,
-            }));
-            tasks.push(updateDoc(doc(db, 'channels', ch.id), { items: merged }));
-          });
-        } else {
-          tasks.push(
-            addDoc(collection(db, 'channels'), {
-              name: `Programación - ${client.name}`,
-              clientId: client.id,
-              items: [{ ...lockedAd, order: 0 }],
-            })
-          );
-        }
+      await updateDoc(doc(db, 'channels', activeChannel.id), {
+        items: [...sortedItems, newItem],
       });
-
-      await Promise.all(tasks);
-      showToast(
-        'ok',
-        `Pauta inyectada en ${clients.length} comercio(s) de la red automáticamente`
-      );
+      setMediaTitle('');
+      setMediaUrl('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      showToast('ok', 'Contenido agregado al canal');
     } catch {
-      showToast('err', 'Error al replicar la pauta en los comercios');
+      showToast('err', 'Error al guardar el contenido');
     }
   };
 
-  const handlePublish = async () => {
-    if (!selectedChannelId) return;
-    setIsPublishing(true);
+  // Reordenar o eliminar ítem del canal
+  const handleMoveItem = async (index: number, direction: -1 | 1) => {
+    if (!activeChannel) return;
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= sortedItems.length) return;
+
+    const item = sortedItems[index];
+    if (!isAgency && item.createdBy === 'agency') {
+      showToast('err', 'Las pautas de Agencia están bloqueadas');
+      return;
+    }
+
+    const copy = [...sortedItems];
+    const [removed] = copy.splice(index, 1);
+    copy.splice(targetIdx, 0, removed);
+    const reordered = copy.map((it, idx) => ({ ...it, order: idx }));
+
+    await updateDoc(doc(db, 'channels', activeChannel.id), { items: reordered });
+  };
+
+  const handleDeleteItem = async (item: MediaItem) => {
+    if (!activeChannel) return;
+    if (!isAgency && item.createdBy === 'agency') {
+      showToast('err', 'No podés borrar una pauta de Agencia');
+      return;
+    }
+
+    const filtered = sortedItems
+      .filter((it) => it.id !== item.id)
+      .map((it, idx) => ({ ...it, order: idx }));
+
+    await updateDoc(doc(db, 'channels', activeChannel.id), { items: filtered });
+    showToast('ok', 'Contenido eliminado');
+  };
+
+  // Replicar pauta de Agencia en todos los canales
+  const handleBroadcastAgencyItem = async (item: MediaItem) => {
+    if (!isAgency) return;
     try {
-      const normalized = draftItems.map((item, idx) => ({ ...item, order: idx }));
-      await updateDoc(doc(db, 'channels', selectedChannelId), {
-        items: normalized,
-      });
-      setHasChanges(false);
-      showToast('ok', 'Programación publicada en todas las pantallas');
+      let updatedCount = 0;
+      for (const ch of channels) {
+        if (ch.id === activeChannel?.id) continue;
+        const existing = ch.items || [];
+        if (existing.some((it) => it.url === item.url && it.title === item.title)) continue;
+
+        const cloned: MediaItem = {
+          ...item,
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          order: existing.length,
+          createdBy: 'agency',
+        };
+        await updateDoc(doc(db, 'channels', ch.id), {
+          items: [...existing, cloned],
+        });
+        updatedCount++;
+      }
+      showToast('ok', `Pauta replicada en ${updatedCount} canales adicionales`);
     } catch {
-      showToast('err', 'Error al publicar en Firestore');
-    } finally {
-      setIsPublishing(false);
+      showToast('err', 'Error al replicar la pauta');
     }
   };
 
-  // Pantallas
+  // Vincular Televisor por código de 6 dígitos
   const handlePairScreen = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile) return;
-    const code = pairingCode.trim().toUpperCase();
-    if (!code) return;
+    const cleanCode = pairCodeInput.trim().toUpperCase();
+    if (!cleanCode) return;
 
-    const assignedClientId =
-      profile.role === 'client' ? profile.clientId || '' : newScreenClientId;
+    const targetScreen = screens.find((s) => s.pairingCode === cleanCode);
+    if (!targetScreen) {
+      showToast('err', 'Código no encontrado. Verificá la pantalla del TV');
+      return;
+    }
 
-    setIsPairing(true);
+    const assignedClientId = isAgency
+      ? pairClientIdInput || (selectedClientFilter !== 'all' ? selectedClientFilter : '')
+      : profile?.clientId || '';
+
+    const defaultChannel =
+      visibleChannels.find((c) => !assignedClientId || c.clientId === assignedClientId)?.id ||
+      visibleChannels[0]?.id ||
+      '';
+
     try {
-      const q = query(collection(db, 'screens'), where('pairingCode', '==', code));
-      const snap = await getDocs(q);
-
-      if (snap.empty) {
-        showToast('err', 'No se encontró ninguna pantalla con ese código');
-        return;
-      }
-
-      const targetDoc = snap.docs[0];
-      const defaultChannelForClient = assignedClientId
-        ? channels.find((c) => c.clientId === assignedClientId)?.id || selectedChannelId
-        : selectedChannelId;
-
-      await updateDoc(doc(db, 'screens', targetDoc.id), {
+      await updateDoc(doc(db, 'screens', targetScreen.id), {
         isPaired: true,
-        name: newScreenName.trim() || `Pantalla ${code}`,
-        channelId: defaultChannelForClient || '',
-        ...(assignedClientId ? { clientId: assignedClientId } : { clientId: '' }),
+        name: pairNameInput.trim() || `TV ${cleanCode}`,
+        clientId: assignedClientId,
+        channelId: defaultChannel,
         command: 'playing',
-        rotation: 0,
+        callerEnabled: targetScreen.callerEnabled ?? false,
+        callerTheme: targetScreen.callerTheme ?? 'clinical',
       });
-
-      setPairingCode('');
-      setNewScreenName('');
-      showToast('ok', 'Pantalla vinculada con éxito');
+      setPairCodeInput('');
+      setPairNameInput('');
+      showToast('ok', 'Televisor vinculado con éxito');
     } catch {
       showToast('err', 'Error al vincular la pantalla');
-    } finally {
-      setIsPairing(false);
     }
   };
 
+  // Actualizar propiedades de una pantalla
   const handleUpdateScreen = async (screenId: string, patch: Partial<Screen>) => {
     try {
       await updateDoc(doc(db, 'screens', screenId), patch);
     } catch {
-      showToast('err', 'Error actualizando la pantalla');
+      showToast('err', 'No se pudo actualizar el televisor');
     }
   };
 
   const handleUnpairScreen = async (screenId: string) => {
-    try {
-      await updateDoc(doc(db, 'screens', screenId), {
-        isPaired: false,
-        channelId: '',
-      });
-      showToast('ok', 'Pantalla desvinculada');
-    } catch {
-      showToast('err', 'Error al desvincular');
-    }
+    await handleUpdateScreen(screenId, {
+      isPaired: false,
+      channelId: '',
+      callerEnabled: false,
+    });
+    showToast('ok', 'Pantalla desvinculada');
   };
 
-  const openClientInEditor = (clientId: string, preferredChannelId?: string) => {
-    setHasChanges(false);
-    setClientFilterId(clientId || 'agency_only');
-    if (preferredChannelId) {
-      setSelectedChannelId(preferredChannelId);
-    } else {
-      const firstChannel = channels.find((c) =>
-        clientId ? c.clientId === clientId : !c.clientId
-      );
-      if (firstChannel) setSelectedChannelId(firstChannel.id);
-    }
-    setPreviewIndex(0);
-    setAgencyTab('editor');
+  const getClientName = (clientId?: string) => {
+    if (!clientId) return 'Sin asignar';
+    return clients.find((c) => c.id === clientId)?.name || 'Comercio';
+  };
+
+  const isScreenOnline = (scr: Screen) => {
+    const last = scr.telemetry?.lastSeen;
+    if (!last) return false;
+    return nowTs - last < 65000;
   };
 
   // Pantalla de carga inicial
   if (authLoading) {
     return (
       <div className="min-h-screen bg-neutral-950 text-neutral-400 flex items-center justify-center">
-        Verificando credenciales...
+        Cargando Torre de Control...
       </div>
     );
   }
 
   // Pantalla de Login
-  if (!profile) {
+  if (!authUser || !profile) {
     return (
       <div className="min-h-screen bg-neutral-950 text-white flex items-center justify-center p-6">
         <form
           onSubmit={handleLogin}
-          className="w-full max-w-sm bg-neutral-900 border border-neutral-800 rounded-2xl p-8 shadow-2xl space-y-4"
+          className="w-full max-w-sm bg-neutral-900 border border-neutral-800 rounded-2xl p-8 shadow-2xl space-y-5"
         >
           <div>
-            <span className="inline-block px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 text-xs font-medium mb-2">
-              Acceso Plataforma
+            <span className="inline-block px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-400 text-xs font-semibold mb-2">
+              TV-MKT · Acceso Corporativo
             </span>
-            <h1 className="text-2xl font-bold">Iniciar Sesión</h1>
+            <h1 className="text-2xl font-bold">Torre de Control Digital</h1>
             <p className="text-sm text-neutral-400 mt-1">
-              Ingresá con tu cuenta de Agencia o Comercio para gestionar tus pantallas.
+              Ingresá con tu cuenta de Agencia o Comercio.
             </p>
           </div>
 
-          <div className="space-y-3 pt-2">
+          <div className="space-y-3">
             <input
               type="email"
               required
               value={loginEmail}
               onChange={(e) => setLoginEmail(e.target.value)}
               placeholder="Correo electrónico"
-              className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-emerald-500"
-              autoFocus
+              className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-indigo-500"
             />
             <input
               type="password"
@@ -782,802 +538,291 @@ export default function DashboardPage() {
               value={loginPassword}
               onChange={(e) => setLoginPassword(e.target.value)}
               placeholder="Contraseña"
-              className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-emerald-500"
+              className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-indigo-500"
             />
           </div>
+
+          {loginError && <p className="text-xs text-red-400">{loginError}</p>}
 
           <button
             type="submit"
             disabled={isLoggingIn}
-            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-3 rounded-xl transition"
+            className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-3 rounded-xl transition"
           >
-            {isLoggingIn ? 'Ingresando...' : 'Entrar al Panel'}
+            {isLoggingIn ? 'Ingresando...' : 'Iniciar Sesión'}
           </button>
-
-          {feedbackMsg && (
-            <p className="text-center text-sm text-red-400">{feedbackMsg.text}</p>
-          )}
         </form>
       </div>
     );
   }
 
-  const isAgency = profile.role === 'agency';
-  const clientNameMap: Record<string, string> = {};
-  clients.forEach((c) => {
-    clientNameMap[c.id] = c.name;
-  });
-
-  const isScreenOnline = (scr: ScreenWithMeta) => {
-    const lastSeenMs = Math.max(
-      getTimestampMillis(scr.telemetry?.lastSeen),
-      getTimestampMillis(scr.lastSeen)
-    );
-    return now > 0 && lastSeenMs > 0 && now - lastSeenMs < 75000;
-  };
-
-  // Métricas globales para el Master Agencia
-  const onlineScreensCount = screens.filter(isScreenOnline).length;
-  const totalAgencyLockedAds = channels.reduce(
-    (acc, ch) => acc + (ch.items || []).filter((i) => i.createdBy === 'agency').length,
+  const onlineScreensCount = visibleScreens.filter(isScreenOnline).length;
+  const agencyLockedCount = visibleChannels.reduce(
+    (acc, ch) => acc + (ch.items?.filter((i) => i.createdBy === 'agency').length || 0),
     0
   );
-
-  // Filtros visuales para Editor
-  const visibleChannels =
-    isAgency && clientFilterId !== 'all'
-      ? channels.filter((c) =>
-          clientFilterId === 'agency_only' ? !c.clientId : c.clientId === clientFilterId
-        )
-      : channels;
-
-  const visibleScreens =
-    isAgency && clientFilterId !== 'all'
-      ? screens.filter((s) =>
-          clientFilterId === 'agency_only' ? !s.clientId : s.clientId === clientFilterId
-        )
-      : screens;
-
-  const progressPercent = Math.min(
-    100,
-    Math.round((previewElapsedMs / activePreviewDurationMs) * 100)
-  );
-  const remainingSec = Math.max(
-    0,
-    Math.ceil((activePreviewDurationMs - previewElapsedMs) / 1000)
-  );
-
-  // Tarjeta reutilizable de Monitor en Vivo para cada TV en la Torre de Control
-  const renderLiveMonitorCard = (scr: ScreenWithMeta) => {
-    const online = isScreenOnline(scr);
-    const lastSeenMs = Math.max(
-      getTimestampMillis(scr.telemetry?.lastSeen),
-      getTimestampMillis(scr.lastSeen)
-    );
-    const assignedChannel = channels.find((c) => c.id === scr.channelId);
-    const liveItem = resolveLiveItemForScreen(scr, assignedChannel, now);
-    const isVertical = scr.rotation === 90 || scr.rotation === 270;
-
-    return (
-      <div
-        key={scr.id}
-        className="bg-neutral-950 border border-neutral-800/90 hover:border-neutral-700 rounded-xl p-3.5 flex flex-col justify-between gap-3 transition"
-      >
-        {/* Cabecera del TV */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                online
-                  ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.75)]'
-                  : 'bg-neutral-600'
-              }`}
-            />
-            <h4 className="font-semibold text-sm text-neutral-100 truncate">{scr.name}</h4>
-          </div>
-          <span
-            className={`text-[10px] font-medium px-2 py-0.5 rounded-full shrink-0 ${
-              online
-                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                : 'bg-neutral-900 text-neutral-500 border border-neutral-800'
-            }`}
-          >
-            {online ? 'EN LÍNEA' : formatRelativeTime(lastSeenMs, now)}
-          </span>
-        </div>
-
-        {/* Pantalla simulada en vivo */}
-        <div className="w-full h-36 bg-black rounded-lg border border-neutral-800/80 flex items-center justify-center overflow-hidden relative p-2">
-          <div
-            className={`relative bg-neutral-950 border border-neutral-800 overflow-hidden flex items-center justify-center shadow-inner ${
-              isVertical ? 'h-full aspect-[9/16]' : 'w-full h-full aspect-video'
-            }`}
-          >
-            {scr.command === 'blackout' ? (
-              <div className="text-center px-2">
-                <p className="text-[10px] font-mono uppercase tracking-wider text-red-400">
-                  ⬛ Apagada
-                </p>
-              </div>
-            ) : !liveItem ? (
-              <div className="text-center px-2 text-[11px] text-neutral-600">
-                {assignedChannel ? 'Canal vacío' : 'Sin canal asignado'}
-              </div>
-            ) : (
-              <>
-                {liveItem.type === 'image' && (
-                  <img
-                    src={liveItem.url}
-                    alt={liveItem.title}
-                    className="w-full h-full object-contain"
-                  />
-                )}
-                {liveItem.type === 'video' && (
-                  <video
-                    src={liveItem.url}
-                    autoPlay
-                    muted
-                    loop
-                    playsInline
-                    className="w-full h-full object-contain"
-                  />
-                )}
-                {liveItem.type === 'youtube' && liveItem.youtubeId && (
-                  <img
-                    src={`https://img.youtube.com/vi/${liveItem.youtubeId}/hqdefault.jpg`}
-                    alt={liveItem.title}
-                    className="w-full h-full object-cover"
-                  />
-                )}
-
-                {scr.command === 'paused' && (
-                  <div className="absolute inset-0 bg-black/65 flex items-center justify-center">
-                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                      ⏸ PAUSADA
-                    </span>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-
-          {/* Etiqueta flotante de formato y código */}
-          <span className="absolute top-1.5 right-1.5 text-[9px] font-mono bg-black/75 text-neutral-400 px-1.5 py-0.5 rounded border border-neutral-800">
-            {isVertical ? '9:16' : '16:9'} • {scr.pairingCode}
-          </span>
-        </div>
-
-        {/* Info del spot actual */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="text-neutral-400 truncate">
-              {liveItem ? (
-                <>
-                  <span className="text-emerald-400 mr-1">●</span>
-                  <strong className="text-neutral-200 font-medium">{liveItem.title}</strong>
-                </>
-              ) : (
-                'Esperando programación'
-              )}
-            </span>
-            {liveItem?.createdBy === 'agency' && (
-              <span className="text-[10px] text-indigo-300 bg-indigo-500/10 border border-indigo-500/20 px-1.5 py-0.5 rounded shrink-0">
-                🔒 Agencia
-              </span>
-            )}
-          </div>
-
-          {/* Selector rápido de canal */}
-          <select
-            value={scr.channelId || ''}
-            onChange={(e) => handleUpdateScreen(scr.id, { channelId: e.target.value })}
-            className="w-full bg-neutral-900 border border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-300 focus:outline-none focus:border-indigo-500"
-          >
-            <option value="">-- Sin canal asignado --</option>
-            {channels.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} {c.clientId && clientNameMap[c.clientId] ? `(${clientNameMap[c.clientId]})` : ''}
-              </option>
-            ))}
-          </select>
-
-          {/* Controles instantáneos */}
-          <div className="flex items-center gap-1.5 pt-0.5">
-            <button
-              type="button"
-              onClick={() => handleUpdateScreen(scr.id, { command: 'playing' })}
-              title="Reproducir"
-              className={`flex-1 py-1 rounded-md text-[11px] font-medium border transition ${
-                scr.command === 'playing'
-                  ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
-                  : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
-              }`}
-            >
-              ▶
-            </button>
-            <button
-              type="button"
-              onClick={() => handleUpdateScreen(scr.id, { command: 'paused' })}
-              title="Pausar"
-              className={`flex-1 py-1 rounded-md text-[11px] font-medium border transition ${
-                scr.command === 'paused'
-                  ? 'bg-amber-600/20 border-amber-500/50 text-amber-300'
-                  : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
-              }`}
-            >
-              ⏸
-            </button>
-            <button
-              type="button"
-              onClick={() => handleUpdateScreen(scr.id, { command: 'blackout' })}
-              title="Apagar pantalla"
-              className={`flex-1 py-1 rounded-md text-[11px] font-medium border transition ${
-                scr.command === 'blackout'
-                  ? 'bg-red-600/20 border-red-500/50 text-red-300'
-                  : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
-              }`}
-            >
-              ⬛
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                handleUpdateScreen(scr.id, {
-                  rotation: (scr.rotation === 90 ? 0 : 90) as ScreenRotation,
-                })
-              }
-              title="Alternar Horizontal / Vertical"
-              className="px-2 py-1 rounded-md text-[11px] font-mono bg-neutral-900 border border-neutral-800 text-neutral-300 hover:border-neutral-600"
-            >
-              {scr.rotation || 0}°
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  };
+  const currentPreviewItem =
+    sortedItems.length > 0 ? sortedItems[previewIndex % sortedItems.length] : null;
 
   return (
-    <div className="min-h-screen bg-neutral-950 text-white p-5 md:p-8">
+    <div className="min-h-screen bg-neutral-950 text-white p-4 md:p-8">
       <div className="max-w-7xl mx-auto space-y-6">
-        {/* Header Principal */}
-        <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-neutral-800/90 pb-5">
+        {/* Cabecera Superior */}
+        <header className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2.5 mb-1">
-              <span
-                className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${
-                  isAgency
-                    ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
-                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                }`}
-              >
-                {isAgency ? 'MODO AGENCIA (MASTER)' : `COMERCIO: ${profile.name || 'Local'}`}
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-bold uppercase tracking-wider text-indigo-400">
+                {isAgency ? 'MODO AGENCIA (MASTER)' : `COMERCIO: ${getClientName(profile.clientId)}`}
               </span>
-              <span className="text-xs text-neutral-500">{profile.email}</span>
+              <span className="text-neutral-500">{profile.email}</span>
             </div>
-            <h1 className="text-2xl font-bold tracking-tight">
-              {isAgency ? 'Torre de Control Digital' : 'Mi Panel de Pantallas'}
-            </h1>
+            <h1 className="text-2xl md:text-3xl font-bold mt-0.5">Torre de Control Digital</h1>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             <a
               href="/player"
               target="_blank"
-              rel="noopener noreferrer"
-              className="bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 px-3.5 py-2 rounded-xl text-xs font-medium text-emerald-400 transition"
+              rel="noreferrer"
+              className="bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 px-3.5 py-2 rounded-xl text-xs font-semibold transition"
             >
               Simular TV (/player) ↗
             </a>
-
+            <a
+              href="/llamador"
+              target="_blank"
+              rel="noreferrer"
+              className="bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 px-3.5 py-2 rounded-xl text-xs font-semibold transition"
+            >
+              Llamador (/llamador) ↗
+            </a>
             <button
+              type="button"
               onClick={handleLogout}
-              className="bg-neutral-900 hover:bg-red-950/40 border border-neutral-700 hover:border-red-800 px-3.5 py-2 rounded-xl text-xs font-medium text-neutral-300 hover:text-red-300 transition"
+              className="bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-neutral-300 px-3.5 py-2 rounded-xl text-xs transition"
             >
               Cerrar Sesión
             </button>
           </div>
         </header>
 
-        {feedbackMsg && (
+        {toast && (
           <div
-            className={`px-4 py-3 rounded-xl text-sm font-medium border ${
-              feedbackMsg.type === 'ok'
+            className={`px-4 py-3 rounded-xl text-xs md:text-sm font-medium border ${
+              toast.type === 'ok'
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                 : 'bg-red-500/10 border-red-500/30 text-red-300'
             }`}
           >
-            {feedbackMsg.text}
+            {toast.text}
           </div>
         )}
 
-        {/* PANEL MASTER AGENCIA: KPIs + NAVEGACIÓN POR PESTAÑAS */}
-        {isAgency && (
-          <>
-            {/* Barra de KPIs ejecutivos */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-              <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
-                <p className="text-xs text-neutral-400">Comercios Activos</p>
-                <p className="text-2xl font-bold mt-1 text-white">{clients.length}</p>
-                <p className="text-[11px] text-neutral-500 mt-0.5">Cuentas de clientes</p>
-              </div>
+        {/* Tarjetas KPI */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
+            <p className="text-xs text-neutral-400">Comercios Activos</p>
+            <p className="text-2xl font-bold mt-1">{isAgency ? clients.length : 1}</p>
+            <p className="text-[11px] text-neutral-500 mt-1">Cuentas de clientes</p>
+          </div>
+          <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
+            <p className="text-xs text-neutral-400">Pantallas Conectadas</p>
+            <p className="text-2xl font-bold mt-1 text-emerald-400">
+              {onlineScreensCount}{' '}
+              <span className="text-sm font-normal text-neutral-500">
+                / {visibleScreens.length} totales
+              </span>
+            </p>
+            <p className="text-[11px] text-neutral-500 mt-1">Monitoreo en tiempo real</p>
+          </div>
+          <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
+            <p className="text-xs text-neutral-400">Canales en Red</p>
+            <p className="text-2xl font-bold mt-1">{visibleChannels.length}</p>
+            <p className="text-[11px] text-neutral-500 mt-1">Listas de reproducción</p>
+          </div>
+          <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
+            <p className="text-xs text-neutral-400">Pautas Agencia Activas</p>
+            <p className="text-2xl font-bold mt-1 text-indigo-400">{agencyLockedCount}</p>
+            <p className="text-[11px] text-neutral-500 mt-1">Espacios bloqueados</p>
+          </div>
+        </div>
 
-              <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
-                <p className="text-xs text-neutral-400">Pantallas Conectadas</p>
-                <div className="flex items-baseline gap-2 mt-1">
-                  <p className="text-2xl font-bold text-emerald-400">{onlineScreensCount}</p>
-                  <span className="text-xs text-neutral-500">/ {screens.length} totales</span>
-                </div>
-                <p className="text-[11px] text-neutral-500 mt-0.5">Monitoreo en tiempo real</p>
-              </div>
+        {/* Pestañas de Navegación */}
+        <nav className="flex flex-wrap items-center gap-2 border-b border-neutral-800 pb-4">
+          <button
+            type="button"
+            onClick={() => setActiveTab('control')}
+            className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
+              activeTab === 'control'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-neutral-900 text-neutral-400 hover:text-white'
+            }`}
+          >
+            📡 Torre de Control (En Vivo)
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('editor')}
+            className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
+              activeTab === 'editor'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-neutral-900 text-neutral-400 hover:text-white'
+            }`}
+          >
+            🎬 Editor de Canales y Pantallas
+          </button>
+          {isAgency && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('clients')}
+              className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
+                activeTab === 'clients'
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-neutral-900 text-neutral-400 hover:text-white'
+              }`}
+            >
+              🏪 Comercios ({clients.length})
+            </button>
+          )}
+        </nav>
 
-              <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
-                <p className="text-xs text-neutral-400">Canales en Red</p>
-                <p className="text-2xl font-bold mt-1 text-white">{channels.length}</p>
-                <p className="text-[11px] text-neutral-500 mt-0.5">Listas de reproducción</p>
-              </div>
-
-              <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4">
-                <p className="text-xs text-neutral-400">Pautas Agencia Activas</p>
-                <p className="text-2xl font-bold mt-1 text-indigo-400">{totalAgencyLockedAds}</p>
-                <p className="text-[11px] text-neutral-500 mt-0.5">Espacios bloqueados</p>
-              </div>
-            </div>
-
-            {/* Selector de pestañas del Master */}
-            <nav className="flex flex-wrap items-center gap-2 bg-neutral-900 p-1.5 rounded-2xl border border-neutral-800 w-fit">
-              <button
-                type="button"
-                onClick={() => setAgencyTab('live')}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
-                  agencyTab === 'live'
-                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/20'
-                    : 'text-neutral-400 hover:text-white'
-                }`}
-              >
-                📡 Torre de Control (En Vivo)
-              </button>
-              <button
-                type="button"
-                onClick={() => setAgencyTab('editor')}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
-                  agencyTab === 'editor'
-                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/20'
-                    : 'text-neutral-400 hover:text-white'
-                }`}
-              >
-                🎬 Editor de Canales y Pautas
-              </button>
-              <button
-                type="button"
-                onClick={() => setAgencyTab('clients')}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
-                  agencyTab === 'clients'
-                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/20'
-                    : 'text-neutral-400 hover:text-white'
-                }`}
-              >
-                🏪 Comercios y Pantallas ({clients.length})
-              </button>
-            </nav>
-          </>
-        )}
-
-        {/* ===================================================================== */}
-        {/* PESTAÑA 1 (SOLO AGENCIA): TORRE DE CONTROL EN VIVO POR COMERCIO       */}
-        {/* ===================================================================== */}
-        {isAgency && agencyTab === 'live' && (
-          <section className="space-y-6">
-            {/* Barra de búsqueda y filtro de estado */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-neutral-900 border border-neutral-800 rounded-2xl p-4">
-              <div className="flex flex-1 items-center gap-3">
-                <input
-                  type="text"
-                  value={liveSearch}
-                  onChange={(e) => setLiveSearch(e.target.value)}
-                  placeholder="Buscar comercio o nombre de televisor..."
-                  className="w-full sm:max-w-xs bg-neutral-950 border border-neutral-700 rounded-xl px-3.5 py-2 text-xs focus:outline-none focus:border-indigo-500"
-                />
-
-                <div className="flex items-center gap-1 bg-neutral-950 p-1 rounded-xl border border-neutral-800">
-                  {(
-                    [
-                      { id: 'all', label: 'Todos' },
-                      { id: 'online', label: 'En línea' },
-                      { id: 'offline', label: 'Offline' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setLiveStatusFilter(opt.id)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-                        liveStatusFilter === opt.id
-                          ? 'bg-neutral-800 text-white'
-                          : 'text-neutral-400 hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setAgencyTab('clients')}
-                className="bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-4 py-2 rounded-xl text-xs transition shrink-0"
-              >
-                + Nuevo Comercio / Vincular TV
-              </button>
-            </div>
-
-            {/* Grilla de Tarjetas de Comercios */}
-            {clients.length === 0 && screens.length === 0 ? (
-              <div className="bg-neutral-900 border border-dashed border-neutral-800 rounded-2xl p-12 text-center space-y-3">
-                <p className="text-neutral-300 font-medium">
-                  Todavía no tenés comercios ni televisores en la red
-                </p>
-                <p className="text-xs text-neutral-500 max-w-md mx-auto">
-                  Creá tu primer local comercial y vinculá su pantalla para monitorear en vivo
-                  lo que se está emitiendo.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setAgencyTab('clients')}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-4 py-2 rounded-xl text-xs transition"
+        {/* PESTAÑA 1: TORRE DE CONTROL EN VIVO */}
+        {activeTab === 'control' && (
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold">Estado en Vivo de Televisores</h2>
+              {isAgency && (
+                <select
+                  value={selectedClientFilter}
+                  onChange={(e) => setSelectedClientFilter(e.target.value)}
+                  className="bg-neutral-900 border border-neutral-800 rounded-xl px-3.5 py-2 text-xs"
                 >
-                  Crear Primer Comercio
-                </button>
+                  <option value="all">Todos los comercios ({clients.length})</option>
+                  {clients.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      Comercio: {c.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {visibleScreens.length === 0 ? (
+              <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-10 text-center text-sm text-neutral-400">
+                No hay pantallas vinculadas todavía. Andá a{' '}
+                <strong>Editor de Canales y Pantallas</strong> para vincular tu primer TV.
               </div>
             ) : (
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                {clients
-                  .filter((client) => {
-                    const clientScreens = screens.filter((s) => s.clientId === client.id);
-                    const matchesSearch =
-                      !liveSearch.trim() ||
-                      client.name.toLowerCase().includes(liveSearch.toLowerCase()) ||
-                      client.email.toLowerCase().includes(liveSearch.toLowerCase()) ||
-                      clientScreens.some((s) =>
-                        s.name.toLowerCase().includes(liveSearch.toLowerCase())
-                      );
-                    if (!matchesSearch) return false;
-
-                    if (liveStatusFilter === 'online') {
-                      return clientScreens.some(isScreenOnline);
-                    }
-                    if (liveStatusFilter === 'offline') {
-                      return clientScreens.length === 0 || clientScreens.some((s) => !isScreenOnline(s));
-                    }
-                    return true;
-                  })
-                  .map((client) => {
-                    const clientScreens = screens.filter((s) => s.clientId === client.id);
-                    const clientChannels = channels.filter((c) => c.clientId === client.id);
-                    const onlineCount = clientScreens.filter(isScreenOnline).length;
-
-                    return (
-                      <article
-                        key={client.id}
-                        className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 flex flex-col justify-between gap-5 shadow-lg"
-                      >
-                        {/* Encabezado de la tarjeta del comercio */}
-                        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-800/80 pb-4">
-                          <div>
-                            <div className="flex items-center gap-2.5">
-                              <h3 className="text-lg font-bold text-white">{client.name}</h3>
-                              <span
-                                className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-                                  onlineCount > 0
-                                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                                    : 'bg-neutral-800 text-neutral-400 border-neutral-700'
-                                }`}
-                              >
-                                {onlineCount}/{clientScreens.length} TVs online
-                              </span>
-                            </div>
-                            <p className="text-xs text-neutral-400 mt-0.5">
-                              {client.email} • {clientChannels.length} canal(es)
-                            </p>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => openClientInEditor(client.id, clientChannels[0]?.id)}
-                            className="bg-neutral-950 hover:bg-indigo-600/20 border border-neutral-700 hover:border-indigo-500/50 text-indigo-300 px-3.5 py-2 rounded-xl text-xs font-semibold transition"
-                          >
-                            Editar Programación →
-                          </button>
-                        </div>
-
-                        {/* Monitores en vivo de los TVs del comercio */}
-                        {clientScreens.length === 0 ? (
-                          <div className="border border-dashed border-neutral-800 rounded-xl p-6 text-center space-y-2">
-                            <p className="text-xs text-neutral-500">
-                              Este comercio aún no tiene pantallas vinculadas.
-                            </p>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setNewScreenClientId(client.id);
-                                setAgencyTab('clients');
-                              }}
-                              className="text-xs text-emerald-400 hover:underline"
-                            >
-                              + Vincular un TV a {client.name}
-                            </button>
-                          </div>
-                        ) : (
-                          <div
-                            className={`grid gap-3.5 ${
-                              clientScreens.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
-                            }`}
-                          >
-                            {clientScreens.map((scr) => renderLiveMonitorCard(scr))}
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
-
-                {/* Tarjeta especial para pantallas propias de la Agencia sin comercio asignado */}
-                {(() => {
-                  const agencyScreens = screens.filter((s) => !s.clientId);
-                  if (agencyScreens.length === 0) return null;
-                  const onlineCount = agencyScreens.filter(isScreenOnline).length;
-
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {visibleScreens.map((scr) => {
+                  const online = isScreenOnline(scr);
                   return (
-                    <article className="bg-neutral-900 border border-indigo-500/30 rounded-2xl p-5 flex flex-col justify-between gap-5 shadow-lg">
-                      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-800/80 pb-4">
+                    <div
+                      key={scr.id}
+                      className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-4"
+                    >
+                      <div className="flex items-start justify-between gap-2">
                         <div>
-                          <div className="flex items-center gap-2.5">
-                            <h3 className="text-lg font-bold text-indigo-200">
-                              Pantallas Propias de Agencia
-                            </h3>
-                            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                              {onlineCount}/{agencyScreens.length} online
-                            </span>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`w-2.5 h-2.5 rounded-full ${
+                                online ? 'bg-emerald-400 animate-pulse' : 'bg-neutral-600'
+                              }`}
+                            />
+                            <h3 className="font-bold text-base">{scr.name}</h3>
                           </div>
-                          <p className="text-xs text-neutral-400 mt-0.5">
-                            Televisores sin comercio asignado (demos o vía pública)
+                          <p className="text-xs text-neutral-400 mt-1">
+                            {getClientName(scr.clientId)} · Código:{' '}
+                            <span className="font-mono text-neutral-200">{scr.pairingCode}</span>
                           </p>
                         </div>
 
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            online
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-neutral-800 text-neutral-400'
+                          }`}
+                        >
+                          {online ? 'EN LÍNEA' : 'SIN SEÑAL'}
+                        </span>
+                      </div>
+
+                      <div className="bg-neutral-950 border border-neutral-800/80 rounded-xl p-3 text-xs space-y-1">
+                        <p className="text-neutral-400">
+                          Emitiendo ahora:{' '}
+                          <span className="text-white font-medium">
+                            {scr.telemetry?.currentItemTitle || 'Esperando reporte...'}
+                          </span>
+                        </p>
+                        <p className="text-neutral-500 text-[11px]">
+                          Canal:{' '}
+                          {channels.find((c) => c.id === scr.channelId)?.name || 'Sin canal'} ·
+                          Turnos: {scr.callerEnabled ? 'Activos (L-Bar)' : 'Ocultos'}
+                        </p>
+                      </div>
+
+                      {/* Botón rápido de Modo Llamador */}
+                      <div className="flex items-center justify-between bg-neutral-950/70 border border-neutral-800 rounded-xl px-3 py-2">
+                        <span className="text-xs text-neutral-300">Columna de Turnos</span>
                         <button
                           type="button"
-                          onClick={() => openClientInEditor('')}
-                          className="bg-neutral-950 hover:bg-indigo-600/20 border border-neutral-700 hover:border-indigo-500/50 text-indigo-300 px-3.5 py-2 rounded-xl text-xs font-semibold transition"
+                          onClick={() =>
+                            handleUpdateScreen(scr.id, { callerEnabled: !scr.callerEnabled })
+                          }
+                          className={`px-3 py-1 rounded-lg text-xs font-bold border transition ${
+                            scr.callerEnabled
+                              ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                              : 'bg-neutral-900 border-neutral-700 text-neutral-400'
+                          }`}
                         >
-                          Editar Canales →
+                          {scr.callerEnabled ? '🔔 ON' : '🔕 OFF'}
                         </button>
                       </div>
 
-                      <div
-                        className={`grid gap-3.5 ${
-                          agencyScreens.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
-                        }`}
-                      >
-                        {agencyScreens.map((scr) => renderLiveMonitorCard(scr))}
+                      {/* Controles Remotos */}
+                      <div className="grid grid-cols-3 gap-2">
+                        {(['playing', 'paused', 'blackout'] as ScreenCommand[]).map((cmd) => (
+                          <button
+                            key={cmd}
+                            type="button"
+                            onClick={() => handleUpdateScreen(scr.id, { command: cmd })}
+                            className={`py-2 rounded-lg text-xs font-semibold border transition ${
+                              scr.command === cmd
+                                ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
+                                : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                            }`}
+                          >
+                            {cmd === 'playing'
+                              ? '▶ Play'
+                              : cmd === 'paused'
+                              ? '⏸ Pausa'
+                              : '⏹ Apagar'}
+                          </button>
+                        ))}
                       </div>
-                    </article>
+                    </div>
                   );
-                })()}
+                })}
               </div>
             )}
           </section>
         )}
 
-        {/* ===================================================================== */}
-        {/* PESTAÑA 3 (SOLO AGENCIA): ALTA DE COMERCIOS Y VINCULACIÓN DE TVs      */}
-        {/* ===================================================================== */}
-        {isAgency && agencyTab === 'clients' && (
-          <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-            {/* Alta de Comercios + Cartera */}
-            <div className="lg:col-span-7 bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-6">
-              <div>
-                <h2 className="text-lg font-semibold">Alta de Nuevo Comercio</h2>
-                <p className="text-xs text-neutral-400 mt-0.5">
-                  Crea un acceso independiente para el dueño del local y su canal inicial.
-                </p>
-              </div>
-
-              <form
-                onSubmit={handleCreateClientAccount}
-                className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-neutral-950 border border-neutral-800 rounded-xl p-4"
-              >
-                <input
-                  type="text"
-                  value={newClientName}
-                  onChange={(e) => setNewClientName(e.target.value)}
-                  placeholder="Nombre (ej. Gym Norte)"
-                  className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
-                />
-                <input
-                  type="email"
-                  value={newClientEmail}
-                  onChange={(e) => setNewClientEmail(e.target.value)}
-                  placeholder="Correo de acceso"
-                  className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
-                />
-                <input
-                  type="text"
-                  value={newClientPassword}
-                  onChange={(e) => setNewClientPassword(e.target.value)}
-                  placeholder="Contraseña (mín. 6)"
-                  className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
-                />
-                <button
-                  type="submit"
-                  disabled={isCreatingClient}
-                  className="sm:col-span-3 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-2.5 px-4 rounded-lg text-sm transition"
-                >
-                  {isCreatingClient ? 'Creando cuenta...' : '+ Crear Comercio y Canal Inicial'}
-                </button>
-              </form>
-
-              <div className="space-y-3">
-                <h3 className="text-sm font-medium text-neutral-400">
-                  Cartera de Clientes ({clients.length})
-                </h3>
-                {clients.length === 0 ? (
-                  <p className="text-sm text-neutral-500 py-4">
-                    Aún no hay comercios creados.
-                  </p>
-                ) : (
-                  <div className="space-y-2.5">
-                    {clients.map((c) => {
-                      const cScreens = screens.filter((s) => s.clientId === c.id);
-                      const cChannels = channels.filter((ch) => ch.clientId === c.id);
-                      return (
-                        <div
-                          key={c.id}
-                          className="bg-neutral-950 border border-neutral-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3"
-                        >
-                          <div>
-                            <p className="font-semibold text-sm text-white">{c.name}</p>
-                            <p className="text-xs text-neutral-400">
-                              {c.email} • {cScreens.length} TV(s) • {cChannels.length} canal(es)
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => openClientInEditor(c.id, cChannels[0]?.id)}
-                              className="px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-xs text-indigo-300 font-medium"
-                            >
-                              Programación
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setAgencyTab('live')}
-                              className="px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-xs text-emerald-300 font-medium"
-                            >
-                              Ver en Vivo
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Vincular y Asignar Pantallas */}
-            <div className="lg:col-span-5 bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-6">
-              <div>
-                <h2 className="text-lg font-semibold">Vincular Nuevo Televisor</h2>
-                <p className="text-xs text-neutral-400 mt-0.5">
-                  Ingresá el código de 6 dígitos que aparece en la pantalla del local.
-                </p>
-              </div>
-
-              <form
-                onSubmit={handlePairScreen}
-                className="bg-neutral-950 border border-neutral-800 rounded-xl p-4 space-y-3"
-              >
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={pairingCode}
-                    onChange={(e) => setPairingCode(e.target.value)}
-                    placeholder="Código 6 dígitos"
-                    maxLength={6}
-                    className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm font-mono uppercase"
-                  />
-                  <input
-                    type="text"
-                    value={newScreenName}
-                    onChange={(e) => setNewScreenName(e.target.value)}
-                    placeholder="Nombre (ej. Vidriera)"
-                    className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
-                  />
-                </div>
-
-                <select
-                  value={newScreenClientId}
-                  onChange={(e) => setNewScreenClientId(e.target.value)}
-                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-xs"
-                >
-                  <option value="">Asignar a comercio: Ninguno (Agencia)</option>
-                  {clients.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      Asignar a comercio: {c.name}
-                    </option>
-                  ))}
-                </select>
-
-                <button
-                  type="submit"
-                  disabled={isPairing}
-                  className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-lg text-sm transition"
-                >
-                  {isPairing ? 'Vinculando...' : 'Vincular Pantalla'}
-                </button>
-              </form>
-
-              <div className="space-y-3">
-                <h3 className="text-sm font-medium text-neutral-400">
-                  Inventario de Pantallas ({screens.length})
-                </h3>
-                {screens.map((scr) => (
-                  <div
-                    key={scr.id}
-                    className="bg-neutral-950 border border-neutral-800 rounded-xl p-3.5 space-y-2.5"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-sm">{scr.name}</span>
-                      <button
-                        type="button"
-                        onClick={() => handleUnpairScreen(scr.id)}
-                        className="text-xs text-neutral-500 hover:text-red-400"
-                      >
-                        Desvincular
-                      </button>
-                    </div>
-                    <select
-                      value={scr.clientId || ''}
-                      onChange={(e) =>
-                        handleUpdateScreen(scr.id, { clientId: e.target.value })
-                      }
-                      className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-xs text-indigo-300"
-                    >
-                      <option value="">Comercio: Sin asignar (Agencia)</option>
-                      {clients.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          Comercio: {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* ===================================================================== */}
-        {/* VISTA EDITOR DE CANALES Y PANTALLAS (PESTAÑA 2 AGENCIA + VISTA LOCAL)  */}
-        {/* ===================================================================== */}
-        {(!isAgency || agencyTab === 'editor') && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+        {/* PESTAÑA 2: EDITOR DE CANALES Y PANTALLAS */}
+        {activeTab === 'editor' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Columna Izquierda: Canales, Vista Previa y Playlist */}
-            <section className="lg:col-span-7 bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-6">
-              {/* Filtro rápido por comercio en el Editor (Solo Agencia) */}
+            <section className="lg:col-span-7 bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-5">
               {isAgency && (
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-neutral-950 border border-neutral-800 rounded-xl p-3">
-                  <span className="text-xs text-neutral-400">Filtrar canales por cliente:</span>
+                <div className="flex items-center justify-between bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2.5">
+                  <span className="text-xs text-neutral-400">Filtrar canales por cliente</span>
                   <select
-                    value={clientFilterId}
-                    onChange={(e) => {
-                      setHasChanges(false);
-                      setClientFilterId(e.target.value);
-                    }}
-                    className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs text-indigo-300"
+                    value={selectedClientFilter}
+                    onChange={(e) => setSelectedClientFilter(e.target.value)}
+                    className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-1.5 text-xs"
                   >
-                    <option value="all">Todos los comercios y canales</option>
-                    <option value="agency_only">Solo propios de Agencia</option>
+                    <option value="all">Todos los comercios</option>
                     {clients.map((c) => (
                       <option key={c.id} value={c.id}>
                         Comercio: {c.name}
@@ -1587,316 +832,220 @@ export default function DashboardPage() {
                 </div>
               )}
 
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <h2 className="text-lg font-semibold">Canales y Programación</h2>
-
-                <form onSubmit={handleCreateChannel} className="flex flex-wrap gap-2">
-                  <input
-                    type="text"
-                    value={newChannelName}
-                    onChange={(e) => setNewChannelName(e.target.value)}
-                    placeholder="Nuevo canal (ej. Promos)"
-                    className="bg-neutral-950 border border-neutral-700 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-emerald-500"
-                  />
-                  {isAgency && (
-                    <select
-                      value={newChannelClientId}
-                      onChange={(e) => setNewChannelClientId(e.target.value)}
-                      className="bg-neutral-950 border border-neutral-700 rounded-xl px-3 py-2 text-sm"
-                    >
-                      <option value="">Canal General Agencia</option>
-                      {clients.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          Para: {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  <button
-                    type="submit"
-                    className="bg-neutral-800 hover:bg-neutral-700 px-4 py-2 rounded-xl text-sm font-medium transition"
+              {/* Crear Canal */}
+              <form onSubmit={handleCreateChannel} className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  value={newChannelName}
+                  onChange={(e) => setNewChannelName(e.target.value)}
+                  placeholder="Nuevo canal (ej. Promos)"
+                  className="flex-1 min-w-[160px] bg-neutral-950 border border-neutral-800 rounded-xl px-3.5 py-2 text-xs"
+                />
+                {isAgency && (
+                  <select
+                    value={newChannelClientId}
+                    onChange={(e) => setNewChannelClientId(e.target.value)}
+                    className="bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
                   >
-                    + Crear
+                    <option value="">Asignar comercio...</option>
+                    {clients.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="submit"
+                  className="bg-neutral-800 hover:bg-neutral-700 px-4 py-2 rounded-xl text-xs font-semibold transition"
+                >
+                  + Crear
+                </button>
+              </form>
+
+              {/* Selector de Canales */}
+              <div className="flex flex-wrap gap-2">
+                {visibleChannels.map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedChannelId(ch.id);
+                      setPreviewIndex(0);
+                    }}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                      ch.id === activeChannel?.id
+                        ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
+                        : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    {ch.name}{' '}
+                    <span className="text-[10px] opacity-70">
+                      ({getClientName(ch.clientId)})
+                    </span>
                   </button>
-                </form>
+                ))}
               </div>
 
-              {/* Selector de canal activo */}
-              {visibleChannels.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  {visibleChannels.map((ch) => {
-                    const ownerLabel =
-                      isAgency && ch.clientId ? clientNameMap[ch.clientId] : null;
-                    return (
-                      <div
-                        key={ch.id}
-                        className={`flex items-center rounded-xl border text-sm transition ${
-                          selectedChannelId === ch.id
-                            ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
-                            : 'bg-neutral-950 border-neutral-800 text-neutral-300 hover:border-neutral-700'
+              {/* Vista Previa del Loop */}
+              <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-neutral-400">
+                    Vista Previa del Loop
+                  </span>
+                  <div className="flex gap-1.5">
+                    {(['16:9', '9:16'] as const).map((ori) => (
+                      <button
+                        key={ori}
+                        type="button"
+                        onClick={() => setPreviewOrientation(ori)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] ${
+                          previewOrientation === ori
+                            ? 'bg-neutral-800 text-white font-semibold'
+                            : 'text-neutral-500'
                         }`}
                       >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setHasChanges(false);
-                            setSelectedChannelId(ch.id);
-                            setPreviewIndex(0);
-                          }}
-                          className="px-4 py-2 font-medium flex items-center gap-2"
-                        >
-                          <span>{ch.name}</span>
-                          {ownerLabel && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-400">
-                              {ownerLabel}
-                            </span>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteChannel(ch.id)}
-                          title="Eliminar canal"
-                          className="pr-3 pl-1 py-2 text-neutral-500 hover:text-red-400"
-                        >
-                          ×
-                        </button>
-                      </div>
-                    );
-                  })}
+                        {ori === '16:9' ? 'Horizontal 16:9' : 'Vertical 9:16'}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              ) : (
-                <p className="text-sm text-neutral-500">
-                  No hay canales en esta vista. Creá uno para comenzar a cargar anuncios.
-                </p>
-              )}
 
-              {/* Monitor de Previsualización en Vivo */}
-              {selectedChannelId && (
-                <div className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
-                        Vista Previa del Loop
-                      </span>
-                      <span
-                        className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                          hasChanges
-                            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                            : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                        }`}
-                      >
-                        {hasChanges ? 'Borrador sin publicar' : 'Publicado'}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1 bg-neutral-900 p-1 rounded-lg border border-neutral-800">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewAspect('16:9')}
-                        className={`px-2.5 py-1 rounded text-xs font-medium transition ${
-                          previewAspect === '16:9'
-                            ? 'bg-neutral-700 text-white'
-                            : 'text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        Horizontal 16:9
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPreviewAspect('9:16')}
-                        className={`px-2.5 py-1 rounded text-xs font-medium transition ${
-                          previewAspect === '9:16'
-                            ? 'bg-neutral-700 text-white'
-                            : 'text-neutral-400 hover:text-white'
-                        }`}
-                      >
-                        Vertical 9:16
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="w-full bg-black/80 rounded-xl p-4 flex items-center justify-center border border-neutral-900">
-                    <div
-                      className={`relative bg-black border-2 border-neutral-800 rounded-lg overflow-hidden shadow-2xl flex items-center justify-center transition-all duration-300 ${
-                        previewAspect === '16:9'
-                          ? 'w-full aspect-video'
-                          : 'w-52 sm:w-60 aspect-[9/16]'
-                      }`}
-                    >
-                      {!activePreviewItem ? (
-                        <div className="text-center px-4 text-xs text-neutral-500">
-                          Agregá una imagen, video o YouTube para previsualizar cómo se verá en el TV.
-                        </div>
-                      ) : (
-                        <>
-                          <div className="absolute inset-0 flex items-center justify-center">
-                            {activePreviewItem.type === 'image' && (
-                              <img
-                                key={`in-${activePreviewItem.id}`}
-                                src={activePreviewItem.url}
-                                alt={activePreviewItem.title}
-                                className="w-full h-full object-contain"
-                              />
-                            )}
-                            {activePreviewItem.type === 'video' && (
-                              <video
-                                key={`in-${activePreviewItem.id}`}
-                                src={activePreviewItem.url}
-                                autoPlay={previewPlaying}
-                                muted
-                                loop
-                                playsInline
-                                className="w-full h-full object-contain"
-                              />
-                            )}
-                            {activePreviewItem.type === 'youtube' &&
-                              activePreviewItem.youtubeId && (
-                                <iframe
-                                  key={`in-${activePreviewItem.id}`}
-                                  className="w-full h-full pointer-events-none"
-                                  src={`https://www.youtube.com/embed/${activePreviewItem.youtubeId}?autoplay=${
-                                    previewPlaying ? 1 : 0
-                                  }&mute=1&controls=0&rel=0&modestbranding=1&playsinline=1`}
-                                  title={activePreviewItem.title}
-                                  allow="autoplay; encrypted-media"
-                                />
-                              )}
-                          </div>
-
-                          {outgoingPreviewItem && (
-                            <div
-                              className={`absolute inset-0 bg-black flex items-center justify-center pointer-events-none transition-opacity duration-500 ${
-                                outgoingPreviewFading ? 'opacity-0' : 'opacity-100'
-                              }`}
-                            >
-                              {outgoingPreviewItem.type === 'image' && (
-                                <img
-                                  src={outgoingPreviewItem.url}
-                                  alt={outgoingPreviewItem.title}
-                                  className="w-full h-full object-contain"
-                                />
-                              )}
-                              {outgoingPreviewItem.type === 'video' && (
-                                <video
-                                  src={outgoingPreviewItem.url}
-                                  muted
-                                  playsInline
-                                  className="w-full h-full object-contain"
-                                />
-                              )}
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  {activePreviewItem && (
-                    <div className="space-y-2">
-                      <div className="w-full h-1.5 bg-neutral-800 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-emerald-500 transition-all duration-100"
-                          style={{ width: `${progressPercent}%` }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-xs text-neutral-400">
-                        <span className="truncate max-w-[60%]">
-                          Spot {safePreviewIndex + 1}/{draftItems.length}:{' '}
-                          <strong className="text-neutral-200">{activePreviewItem.title}</strong> (
-                          {remainingSec}s)
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewPlaying((p) => !p)}
-                            className="px-2.5 py-1 rounded bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-neutral-200"
-                          >
-                            {previewPlaying ? '⏸ Pausar' : '▶ Reproducir'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPreviewIndex((idx) => (idx + 1) % draftItems.length)
-                            }
-                            className="px-2.5 py-1 rounded bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-neutral-200"
-                          >
-                            Siguiente ⏭
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                <div
+                  className={`mx-auto bg-black border border-neutral-800 rounded-xl overflow-hidden flex items-center justify-center ${
+                    previewOrientation === '16:9'
+                      ? 'w-full aspect-video'
+                      : 'w-56 aspect-[9/16]'
+                  }`}
+                >
+                  {!currentPreviewItem ? (
+                    <p className="text-xs text-neutral-500">Canal sin contenidos</p>
+                  ) : currentPreviewItem.type === 'image' ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={currentPreviewItem.url}
+                      alt={currentPreviewItem.title}
+                      className="w-full h-full object-contain"
+                    />
+                  ) : currentPreviewItem.type === 'video' ? (
+                    <video
+                      src={currentPreviewItem.url}
+                      autoPlay
+                      muted
+                      loop
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <iframe
+                      src={`https://www.youtube.com/embed/${
+                        currentPreviewItem.youtubeId || ''
+                      }?autoplay=1&mute=1&controls=0`}
+                      title={currentPreviewItem.title}
+                      className="w-full h-full border-0"
+                    />
                   )}
                 </div>
-              )}
 
-              {/* Formulario agregar contenido */}
-              {selectedChannelId && (
+                {sortedItems.length > 0 && (
+                  <div className="flex items-center justify-between text-xs text-neutral-400">
+                    <span>
+                      Spot {(previewIndex % sortedItems.length) + 1}/{sortedItems.length}:{' '}
+                      <strong className="text-white">{currentPreviewItem?.title}</strong>
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewPaused((p) => !p)}
+                        className="bg-neutral-900 border border-neutral-800 px-2.5 py-1 rounded-lg"
+                      >
+                        {previewPaused ? '▶ Reanudar' : '⏸ Pausar'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewIndex((prev) => (prev + 1) % sortedItems.length)
+                        }
+                        className="bg-neutral-900 border border-neutral-800 px-2.5 py-1 rounded-lg"
+                      >
+                        Siguiente ⏭
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Formulario Agregar Contenido */}
+              {activeChannel && (
                 <form
-                  onSubmit={handleAddItem}
-                  className="bg-neutral-950 border border-neutral-800 rounded-xl p-4 space-y-4"
+                  onSubmit={handleAddMedia}
+                  className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-medium text-neutral-300">
+                    <span className="text-xs font-semibold text-neutral-300">
                       {isAgency
                         ? 'Agregar pauta de Agencia (se bloqueará para el comercio)'
-                        : 'Agregar contenido propio'}
+                        : 'Agregar anuncio propio'}
                     </span>
-                    <label className="cursor-pointer bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-3.5 py-2 rounded-lg transition">
-                      {isUploading ? 'Subiendo...' : 'Elegir Archivo (Imagen / MP4)'}
+                    <div>
                       <input
+                        ref={fileInputRef}
                         type="file"
                         accept="image/*,video/mp4,video/webm"
                         onChange={handleFileUpload}
-                        disabled={isUploading}
                         className="hidden"
                       />
-                    </label>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                      >
+                        {uploadProgress !== null
+                          ? `Subiendo ${uploadProgress}%...`
+                          : 'Elegir Archivo (Imagen / MP4)'}
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                     <input
                       type="text"
-                      value={itemTitle}
-                      onChange={(e) => setItemTitle(e.target.value)}
+                      required
+                      value={mediaTitle}
+                      onChange={(e) => setMediaTitle(e.target.value)}
                       placeholder="Título del anuncio"
-                      className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
+                      className="sm:col-span-5 bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
                     />
                     <select
-                      value={itemType}
-                      onChange={(e) =>
-                        setItemType(e.target.value as 'image' | 'video' | 'youtube')
-                      }
-                      className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
+                      value={mediaType}
+                      onChange={(e) => setMediaType(e.target.value as MediaType)}
+                      className="sm:col-span-4 bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
                     >
                       <option value="image">Imagen (URL / Subida)</option>
                       <option value="video">Video MP4 (URL / Subida)</option>
-                      <option value="youtube">YouTube Link</option>
+                      <option value="youtube">Video YouTube</option>
                     </select>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="number"
-                        min={2}
-                        max={3600}
-                        value={itemDuration}
-                        onChange={(e) => setItemDuration(Number(e.target.value))}
-                        className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
-                      />
-                      <span className="text-xs text-neutral-400">seg</span>
-                    </div>
+                    <input
+                      type="number"
+                      min={3}
+                      max={300}
+                      value={mediaDuration}
+                      onChange={(e) => setMediaDuration(Number(e.target.value))}
+                      className="sm:col-span-3 bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-center"
+                    />
                   </div>
 
                   <div className="flex gap-2">
                     <input
-                      type="text"
-                      value={itemUrl}
-                      onChange={(e) => setItemUrl(e.target.value)}
+                      type="url"
+                      required
+                      value={mediaUrl}
+                      onChange={(e) => setMediaUrl(e.target.value)}
                       placeholder="URL directa del archivo o enlace de YouTube"
-                      className="flex-1 bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
+                      className="flex-1 bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
                     />
                     <button
                       type="submit"
-                      disabled={isUploading}
-                      className="bg-neutral-800 hover:bg-neutral-700 px-4 py-2 rounded-lg text-sm font-medium transition"
+                      className="bg-neutral-800 hover:bg-neutral-700 px-4 py-2 rounded-xl text-xs font-semibold transition"
                     >
                       Agregar
                     </button>
@@ -1904,178 +1053,139 @@ export default function DashboardPage() {
                 </form>
               )}
 
-              {/* Lista de reproducción */}
-              {selectedChannelId && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-medium text-neutral-400">
-                      Lista de reproducción ({draftItems.length})
-                    </h3>
-                    <button
-                      type="button"
-                      onClick={handlePublish}
-                      disabled={isPublishing}
-                      className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${
-                        hasChanges
-                          ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20'
-                          : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-200'
-                      }`}
-                    >
-                      {isPublishing ? 'Publicando...' : 'Publicar en Pantallas'}
-                    </button>
-                  </div>
-
-                  {draftItems.length === 0 ? (
-                    <div className="border border-dashed border-neutral-800 rounded-xl p-6 text-center text-sm text-neutral-500">
-                      Este canal todavía no tiene contenidos.
-                    </div>
-                  ) : (
-                    <ul className="space-y-2">
-                      {draftItems.map((item, idx) => {
-                        const isCurrentInPreview = activePreviewItem?.id === item.id;
-                        const isAgencySlot = item.createdBy === 'agency';
-                        const lockedForUser = !isAgency && isAgencySlot;
-
-                        return (
-                          <li
-                            key={item.id}
-                            onClick={() => setPreviewIndex(idx)}
-                            className={`cursor-pointer flex items-center justify-between gap-3 bg-neutral-950 border rounded-xl p-3 transition ${
-                              isCurrentInPreview
-                                ? 'border-emerald-500/60 bg-emerald-950/10'
-                                : isAgencySlot
-                                ? 'border-indigo-500/30'
-                                : 'border-neutral-800 hover:border-neutral-700'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-mono uppercase px-2 py-0.5 rounded bg-neutral-800 text-neutral-300">
-                                  {item.type}
+              {/* Lista de Reproducción */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-semibold text-neutral-400">
+                  Lista de reproducción ({sortedItems.length})
+                </h3>
+                {sortedItems.length === 0 ? (
+                  <p className="text-xs text-neutral-500">
+                    Agregá imágenes, videos MP4 o enlaces de YouTube arriba.
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {sortedItems.map((item, idx) => {
+                      const lockedForClient = !isAgency && item.createdBy === 'agency';
+                      return (
+                        <li
+                          key={item.id}
+                          className="flex items-center justify-between gap-3 bg-neutral-950 border border-neutral-800 rounded-xl p-3 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-bold uppercase text-neutral-400">
+                                {item.type}
+                              </span>
+                              {item.createdBy === 'agency' && (
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 text-[10px] font-semibold">
+                                  🔒 Pauta Agencia
                                 </span>
-                                {isAgencySlot && (
-                                  <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                                    🔒 Pauta Agencia
-                                  </span>
-                                )}
-                                <p className="font-medium text-sm truncate">{item.title}</p>
-                              </div>
-                              <p className="text-xs text-neutral-500 truncate mt-1">
-                                {item.duration}s • {item.url}
-                              </p>
+                              )}
+                              <span className="font-bold text-white truncate">{item.title}</span>
                             </div>
+                            <p className="text-[11px] text-neutral-500 truncate mt-0.5">
+                              {item.duration}s · {item.url}
+                            </p>
+                          </div>
 
-                            <div
-                              className="flex items-center gap-1"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              {isAgency && isAgencySlot && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isAgency && item.createdBy === 'agency' && (
+                              <button
+                                type="button"
+                                onClick={() => handleBroadcastAgencyItem(item)}
+                                className="bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 px-2.5 py-1 rounded-lg text-[10px] font-semibold"
+                              >
+                                📡 Todos los locales
+                              </button>
+                            )}
+                            {!lockedForClient && (
+                              <>
                                 <button
                                   type="button"
-                                  onClick={() => handleReplicateAgencyAdToAllClients(item)}
-                                  title="Inyectar esta pauta en todos los comercios"
-                                  className="px-2 py-1 mr-1 rounded bg-indigo-600/20 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-300 text-[11px] font-medium"
+                                  onClick={() => handleMoveItem(idx, -1)}
+                                  disabled={idx === 0}
+                                  className="px-2 py-1 bg-neutral-900 rounded-lg disabled:opacity-30"
                                 >
-                                  📢 Todos los locales
+                                  ↑
                                 </button>
-                              )}
-
-                              {!lockedForUser ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleMoveItem(idx, -1)}
-                                    disabled={idx === 0}
-                                    className="p-1.5 text-neutral-400 hover:text-white disabled:opacity-30"
-                                    title="Subir"
-                                  >
-                                    ↑
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleMoveItem(idx, 1)}
-                                    disabled={idx === draftItems.length - 1}
-                                    className="p-1.5 text-neutral-400 hover:text-white disabled:opacity-30"
-                                    title="Bajar"
-                                  >
-                                    ↓
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoveItem(item)}
-                                    className="p-1.5 text-red-400 hover:text-red-300 ml-1"
-                                    title="Eliminar"
-                                  >
-                                    🗑
-                                  </button>
-                                </>
-                              ) : (
-                                <span
-                                  className="text-xs text-neutral-500 px-2"
-                                  title="Espacio reservado por la agencia"
+                                <button
+                                  type="button"
+                                  onClick={() => handleMoveItem(idx, 1)}
+                                  disabled={idx === sortedItems.length - 1}
+                                  className="px-2 py-1 bg-neutral-900 rounded-lg disabled:opacity-30"
                                 >
-                                  Bloqueado
-                                </span>
-                              )}
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-              )}
+                                  ↓
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteItem(item)}
+                                  className="px-2 py-1 bg-red-950/60 text-red-300 rounded-lg"
+                                >
+                                  ✕
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
             </section>
 
-            {/* Columna Derecha: Pantallas vinculadas al filtro/local */}
-            <section className="lg:col-span-5 bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-6">
-              <h2 className="text-lg font-semibold">
-                {isAgency ? `Pantallas (${visibleScreens.length})` : 'Mis Televisores'}
-              </h2>
+            {/* Columna Derecha: Vincular Pantallas, Modo Llamador y Selector de Temas */}
+            <section className="lg:col-span-5 bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-5">
+              <h2 className="text-lg font-bold">Pantallas ({visibleScreens.length})</h2>
 
+              {/* Vincular nueva pantalla */}
               <form
                 onSubmit={handlePairScreen}
-                className="bg-neutral-950 border border-neutral-800 rounded-xl p-4 space-y-3"
+                className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 space-y-3"
               >
                 <div className="flex items-center justify-between">
-                  <p className="text-sm font-medium text-neutral-300">Vincular nueva pantalla</p>
+                  <span className="text-xs font-semibold text-neutral-300">
+                    Vincular nueva pantalla
+                  </span>
                   <a
                     href="/player"
                     target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-xs text-emerald-400 hover:underline"
+                    rel="noreferrer"
+                    className="text-[11px] text-emerald-400 hover:underline"
                   >
                     Obtener código en /player ↗
                   </a>
                 </div>
+
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="text"
-                    value={pairingCode}
-                    onChange={(e) => setPairingCode(e.target.value)}
-                    placeholder="Código 6 dígitos"
                     maxLength={6}
-                    className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm font-mono uppercase"
+                    required
+                    value={pairCodeInput}
+                    onChange={(e) => setPairCodeInput(e.target.value.toUpperCase())}
+                    placeholder="CÓDIGO 6 DÍGITOS"
+                    className="bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs font-mono uppercase"
                   />
                   <input
                     type="text"
-                    value={newScreenName}
-                    onChange={(e) => setNewScreenName(e.target.value)}
-                    placeholder="Nombre (ej. Vidriera)"
-                    className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm"
+                    value={pairNameInput}
+                    onChange={(e) => setPairNameInput(e.target.value)}
+                    placeholder="Nombre (ej. Sala Espera)"
+                    className="bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
                   />
                 </div>
 
                 {isAgency && (
                   <select
-                    value={newScreenClientId}
-                    onChange={(e) => setNewScreenClientId(e.target.value)}
-                    className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-xs"
+                    value={pairClientIdInput}
+                    onChange={(e) => setPairClientIdInput(e.target.value)}
+                    className="w-full bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
                   >
-                    <option value="">Asignar a comercio: Ninguno (Agencia)</option>
+                    <option value="">Asignar a comercio...</option>
                     {clients.map((c) => (
                       <option key={c.id} value={c.id}>
-                        Asignar a comercio: {c.name}
+                        {c.name}
                       </option>
                     ))}
                   </select>
@@ -2083,145 +1193,270 @@ export default function DashboardPage() {
 
                 <button
                   type="submit"
-                  disabled={isPairing}
-                  className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2 rounded-lg text-sm transition"
+                  className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl text-xs transition"
                 >
-                  {isPairing ? 'Vinculando...' : 'Vincular Pantalla'}
+                  Vincular Pantalla
                 </button>
               </form>
 
-              {visibleScreens.length === 0 ? (
-                <p className="text-sm text-neutral-500 text-center py-6">
-                  No hay pantallas vinculadas en esta vista.
-                </p>
-              ) : (
-                <div className="space-y-4">
-                  {visibleScreens.map((scr) => {
-                    const online = isScreenOnline(scr);
-                    const screenChannels = isAgency
-                      ? channels
-                      : channels.filter((c) => c.clientId === profile.clientId);
-
-                    return (
-                      <div
-                        key={scr.id}
-                        className="bg-neutral-950 border border-neutral-800 rounded-xl p-4 space-y-3"
-                      >
-                        <div className="flex items-center justify-between">
+              {/* Listado de Pantallas con Control de Turnos y Temas */}
+              <div className="space-y-3">
+                {visibleScreens.map((scr) => {
+                  const online = isScreenOnline(scr);
+                  const activeTheme = scr.callerTheme || 'clinical';
+                  return (
+                    <div
+                      key={scr.id}
+                      className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 space-y-3"
+                    >
+                      <div className="flex items-start justify-between">
+                        <div>
                           <div className="flex items-center gap-2">
                             <span
-                              className={`w-2.5 h-2.5 rounded-full ${
-                                online ? 'bg-emerald-500' : 'bg-neutral-600'
+                              className={`w-2 h-2 rounded-full ${
+                                online ? 'bg-emerald-400' : 'bg-neutral-600'
                               }`}
                             />
-                            <h3 className="font-semibold text-sm">{scr.name}</h3>
+                            <h3 className="font-bold text-sm">{scr.name}</h3>
                           </div>
-                          {isAgency && (
-                            <button
-                              type="button"
-                              onClick={() => handleUnpairScreen(scr.id)}
-                              className="text-xs text-neutral-500 hover:text-red-400"
-                            >
-                              Desvincular
-                            </button>
-                          )}
+                          <p className="text-[11px] text-neutral-400 mt-0.5">
+                            Código: <span className="font-mono">{scr.pairingCode}</span>
+                          </p>
                         </div>
 
-                        <p className="text-xs text-neutral-500">
-                          Estado: {scr.currentStatus || scr.status || 'Activo'} • Código:{' '}
-                          <span className="font-mono">{scr.pairingCode}</span>
-                        </p>
+                        <button
+                          type="button"
+                          onClick={() => handleUnpairScreen(scr.id)}
+                          className="text-[11px] text-neutral-500 hover:text-red-400"
+                        >
+                          Desvincular
+                        </button>
+                      </div>
 
-                        {isAgency && (
-                          <select
-                            value={scr.clientId || ''}
-                            onChange={(e) =>
-                              handleUpdateScreen(scr.id, { clientId: e.target.value })
-                            }
-                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-xs text-indigo-300"
-                          >
-                            <option value="">Comercio: Sin asignar (Agencia)</option>
-                            {clients.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                Comercio: {c.name}
-                              </option>
-                            ))}
-                          </select>
-                        )}
+                      {isAgency && (
+                        <select
+                          value={scr.clientId || ''}
+                          onChange={(e) =>
+                            handleUpdateScreen(scr.id, { clientId: e.target.value })
+                          }
+                          className="w-full bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
+                        >
+                          <option value="">Sin comercio asignado</option>
+                          {clients.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              Comercio: {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
 
-                        <div className="grid grid-cols-2 gap-2">
-                          <select
-                            value={scr.channelId || ''}
-                            onChange={(e) =>
-                              handleUpdateScreen(scr.id, { channelId: e.target.value })
-                            }
-                            className="bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-xs"
-                          >
-                            <option value="">-- Sin canal --</option>
-                            {screenChannels.map((c) => (
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={scr.channelId || ''}
+                          onChange={(e) =>
+                            handleUpdateScreen(scr.id, { channelId: e.target.value })
+                          }
+                          className="bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
+                        >
+                          <option value="">Sin canal</option>
+                          {channels
+                            .filter((c) => !scr.clientId || c.clientId === scr.clientId)
+                            .map((c) => (
                               <option key={c.id} value={c.id}>
                                 {c.name}
                               </option>
                             ))}
-                          </select>
+                        </select>
 
-                          <select
-                            value={scr.rotation || 0}
-                            onChange={(e) =>
+                        <select
+                          value={scr.rotation || 0}
+                          onChange={(e) =>
+                            handleUpdateScreen(scr.id, {
+                              rotation: Number(e.target.value) as ScreenRotation,
+                            })
+                          }
+                          className="bg-neutral-900 border border-neutral-800 rounded-xl px-3 py-2 text-xs"
+                        >
+                          <option value={0}>Horizontal (0°)</option>
+                          <option value={90}>Vertical (90°)</option>
+                          <option value={180}>Invertido (180°)</option>
+                          <option value={270}>Vertical (270°)</option>
+                        </select>
+                      </div>
+
+                      {/* Play / Pausa / Apagar */}
+                      <div className="grid grid-cols-3 gap-2">
+                        {(['playing', 'paused', 'blackout'] as ScreenCommand[]).map((cmd) => (
+                          <button
+                            key={cmd}
+                            type="button"
+                            onClick={() => handleUpdateScreen(scr.id, { command: cmd })}
+                            className={`py-2 rounded-lg text-xs font-semibold border transition ${
+                              scr.command === cmd
+                                ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
+                                : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
+                            }`}
+                          >
+                            {cmd === 'playing'
+                              ? '▶ Play'
+                              : cmd === 'paused'
+                              ? '⏸ Pausa'
+                              : '⏹ Apagar'}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Interruptor Modo Llamador y Selector de Tema Visual */}
+                      <div className="pt-2.5 border-t border-neutral-800/80 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs text-neutral-300 font-medium">
+                            Modo Llamador (Pantalla Dividida)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
                               handleUpdateScreen(scr.id, {
-                                rotation: Number(e.target.value) as ScreenRotation,
+                                callerEnabled: !scr.callerEnabled,
                               })
                             }
-                            className="bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-xs"
+                            className={`px-3 py-1 rounded-lg text-xs font-bold border transition ${
+                              scr.callerEnabled
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                            }`}
                           >
-                            <option value={0}>Horizontal (0°)</option>
-                            <option value={90}>Vertical (90°)</option>
-                            <option value={180}>Invertido (180°)</option>
-                            <option value={270}>Vertical (270°)</option>
-                          </select>
+                            {scr.callerEnabled ? '🔔 ON' : '🔕 OFF'}
+                          </button>
                         </div>
 
-                        <div className="flex gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateScreen(scr.id, { command: 'playing' })}
-                            className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
-                              scr.command === 'playing'
-                                ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
-                                : 'bg-neutral-900 border-neutral-800 text-neutral-400'
-                            }`}
-                          >
-                            ▶ Play
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateScreen(scr.id, { command: 'paused' })}
-                            className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
-                              scr.command === 'paused'
-                                ? 'bg-amber-600/20 border-amber-500 text-amber-300'
-                                : 'bg-neutral-900 border-neutral-800 text-neutral-400'
-                            }`}
-                          >
-                            ⏸ Pausa
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateScreen(scr.id, { command: 'blackout' })}
-                            className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
-                              scr.command === 'blackout'
-                                ? 'bg-red-600/20 border-red-500 text-red-300'
-                                : 'bg-neutral-900 border-neutral-800 text-neutral-400'
-                            }`}
-                          >
-                            ⬛ Apagar
-                          </button>
+                        <div className="bg-neutral-900/70 border border-neutral-800 rounded-xl p-2 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-medium text-neutral-400">
+                              Estilo visual de Turnos y Mostrador
+                            </span>
+                            <span className="text-[10px] text-neutral-500">
+                              {CALLER_THEMES[activeTheme].label.split('&')[0].trim()}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {Object.values(CALLER_THEMES).map((t) => {
+                              const selected = activeTheme === t.id;
+                              return (
+                                <button
+                                  key={t.id}
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateScreen(scr.id, { callerTheme: t.id })
+                                  }
+                                  className={`p-1.5 rounded-lg border text-left transition flex flex-col gap-1 ${
+                                    selected
+                                      ? 'bg-neutral-800 border-indigo-500 text-white'
+                                      : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:border-neutral-700'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1">
+                                    {t.swatches.map((hex) => (
+                                      <span
+                                        key={hex}
+                                        className="w-2.5 h-2.5 rounded-full border border-white/20"
+                                        style={{ backgroundColor: hex }}
+                                      />
+                                    ))}
+                                  </div>
+                                  <span className="text-[10px] font-semibold leading-tight truncate">
+                                    {t.label.split('&')[0].trim()}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
                       </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* PESTAÑA 3: GESTIÓN DE COMERCIOS (AGENCIA) */}
+        {activeTab === 'clients' && isAgency && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <form
+              onSubmit={handleCreateClient}
+              className="lg:col-span-5 bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-4 h-fit"
+            >
+              <h2 className="text-lg font-bold">Registrar Nuevo Comercio</h2>
+              <p className="text-xs text-neutral-400">
+                Creá la cuenta del cliente para asignarle canales, pautas de Agencia y
+                pantallas.
+              </p>
+
+              <input
+                type="text"
+                required
+                value={newClientName}
+                onChange={(e) => setNewClientName(e.target.value)}
+                placeholder="Nombre del local (ej. Farmacia Central)"
+                className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3.5 py-2.5 text-xs"
+              />
+
+              <input
+                type="email"
+                value={newClientEmail}
+                onChange={(e) => setNewClientEmail(e.target.value)}
+                placeholder="Correo del encargado (opcional)"
+                className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3.5 py-2.5 text-xs"
+              />
+
+              <button
+                type="submit"
+                className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-2.5 rounded-xl text-xs transition"
+              >
+                + Crear Comercio
+              </button>
+            </form>
+
+            <div className="lg:col-span-7 bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-3">
+              <h2 className="text-lg font-bold">Comercios Registrados ({clients.length})</h2>
+              {clients.length === 0 ? (
+                <p className="text-xs text-neutral-400">Todavía no hay comercios cargados.</p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {clients.map((cl) => {
+                    const countScreens = screens.filter(
+                      (s) => s.isPaired && s.clientId === cl.id
+                    ).length;
+                    return (
+                      <li
+                        key={cl.id}
+                        className="flex items-center justify-between bg-neutral-950 border border-neutral-800 rounded-xl p-4 text-xs"
+                      >
+                        <div>
+                          <p className="font-bold text-sm text-white">{cl.name}</p>
+                          <p className="text-neutral-400 mt-0.5">
+                            {cl.email || 'Sin correo'} · {countScreens} pantallas vinculadas
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteDoc(doc(db, 'clients', cl.id));
+                            showToast('ok', 'Comercio eliminado');
+                          }}
+                          className="text-neutral-500 hover:text-red-400 text-xs"
+                        >
+                          Eliminar
+                        </button>
+                      </li>
                     );
                   })}
-                </div>
+                </ul>
               )}
-            </section>
+            </div>
           </div>
         )}
       </div>

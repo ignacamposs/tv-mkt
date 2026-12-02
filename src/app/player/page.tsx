@@ -2,13 +2,11 @@
 
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import {
+  addDoc,
   collection,
   doc,
-  getDocs,
   onSnapshot,
-  query,
   updateDoc,
-  where,
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { getCallerTheme } from '../../lib/callerThemes';
@@ -37,7 +35,6 @@ function playDingDongChime() {
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
 
-    // Primera nota: Mi5 (659.25 Hz)
     const osc1 = ctx.createOscillator();
     const gain1 = ctx.createGain();
     osc1.type = 'sine';
@@ -50,7 +47,6 @@ function playDingDongChime() {
     osc1.start(now);
     osc1.stop(now + 0.6);
 
-    // Segunda nota: Do5 (523.25 Hz)
     const osc2 = ctx.createOscillator();
     const gain2 = ctx.createGain();
     osc2.type = 'sine';
@@ -63,7 +59,7 @@ function playDingDongChime() {
     osc2.start(now + 0.35);
     osc2.stop(now + 1.2);
   } catch {
-    // El navegador bloquea audio si aún no hubo interacción del usuario
+    // El navegador bloquea audio si aún no hubo interacción
   }
 }
 
@@ -102,7 +98,6 @@ export default function PlayerPage() {
   const lastAnnouncedCallIdRef = useRef<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
-  // Monitoreo de red
   useEffect(() => {
     setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
     const goOnline = () => setIsOnline(true);
@@ -115,7 +110,6 @@ export default function PlayerPage() {
     };
   }, []);
 
-  // Recuperar canal cacheado por si se corta Internet
   useEffect(() => {
     try {
       const cached = localStorage.getItem(STORAGE_CHANNEL_CACHE_KEY);
@@ -127,7 +121,6 @@ export default function PlayerPage() {
     }
   }, []);
 
-  // Registrar o recuperar esta pantalla en Firestore
   useEffect(() => {
     let cancelled = false;
 
@@ -140,7 +133,6 @@ export default function PlayerPage() {
         }
 
         const newCode = generatePairingCode();
-        const { addDoc } = await import('firebase/firestore');
         const docRef = await addDoc(collection(db, 'screens'), {
           name: `TV ${newCode}`,
           pairingCode: newCode,
@@ -158,7 +150,6 @@ export default function PlayerPage() {
           setScreenId(docRef.id);
         }
       } catch {
-        // Fallback: buscar si existe o mostrar error de red
         if (!cancelled) {
           setBootError('No se pudo registrar la pantalla. Verificá tu conexión a Internet.');
         }
@@ -171,7 +162,6 @@ export default function PlayerPage() {
     };
   }, []);
 
-  // Escuchar cambios en tiempo real del documento de la pantalla
   useEffect(() => {
     if (!screenId) return;
 
@@ -189,7 +179,6 @@ export default function PlayerPage() {
         setScreen(data);
         setPairingCode(data.pairingCode);
 
-        // Detectar nuevo llamado de turno
         const currentCall = data.callerState?.current;
         if (currentCall && currentCall.id !== lastAnnouncedCallIdRef.current) {
           const isFirstLoad = lastAnnouncedCallIdRef.current === null;
@@ -206,15 +195,12 @@ export default function PlayerPage() {
           }
         }
       },
-      () => {
-        // Si cae la red, sigue reproduciendo con el caché local
-      }
+      () => {}
     );
 
     return () => unsub();
   }, [screenId]);
 
-  // Escuchar el canal asignado a este televisor
   useEffect(() => {
     const channelId = screen?.channelId;
     if (!channelId) {
@@ -239,13 +225,9 @@ export default function PlayerPage() {
 
         try {
           localStorage.setItem(STORAGE_CHANNEL_CACHE_KEY, JSON.stringify(fullChannel));
-        } catch {
-          // Ignorar límite de storage
-        }
+        } catch {}
       },
-      () => {
-        // Mantener caché si falla Firestore
-      }
+      () => {}
     );
 
     return () => unsub();
@@ -260,17 +242,15 @@ export default function PlayerPage() {
     setCurrentIndex((prev) => (prev + 1) % items.length);
   }, [items.length]);
 
-  // Temporizador para imágenes y videos de YouTube
   useEffect(() => {
     if (!activeItem || screen?.command !== 'playing' || !screen?.isPaired) return;
-    if (activeItem.type === 'video') return; // Los videos avanzan con onEnded
+    if (activeItem.type === 'video') return;
 
     const durationMs = Math.max(3, Number(activeItem.duration) || 10) * 1000;
     const timer = setTimeout(advanceSlide, durationMs);
     return () => clearTimeout(timer);
   }, [activeItem, screen?.command, screen?.isPaired, advanceSlide]);
 
-  // Reportar telemetría en vivo a la Torre de Control cada 20 segundos
   useEffect(() => {
     if (!screenId || !screen?.isPaired) return;
 
@@ -292,7 +272,6 @@ export default function PlayerPage() {
     return () => clearInterval(interval);
   }, [screenId, screen?.isPaired, activeItem?.id, activeItem?.title, items.length]);
 
-  // Desbloquear audio del navegador con un clic/toque en pantalla
   const handleUnlockAudio = () => {
     if (!audioUnlocked) {
       setAudioUnlocked(true);
@@ -304,13 +283,10 @@ export default function PlayerPage() {
           const ctx = new AudioCtx();
           ctx.resume();
         }
-      } catch {
-        // Ignorar
-      }
+      } catch {}
     }
   };
 
-  // Pantalla de error inicial
   if (bootError) {
     return (
       <div className="w-screen h-screen bg-black text-white flex flex-col items-center justify-center p-8 text-center">
@@ -320,7 +296,6 @@ export default function PlayerPage() {
     );
   }
 
-  // Pantalla de vinculación (código gigante de 6 dígitos)
   if (!screen || !screen.isPaired) {
     return (
       <div
@@ -356,7 +331,6 @@ export default function PlayerPage() {
     );
   }
 
-  // Modo pantalla apagada (Blackout)
   if (screen.command === 'blackout') {
     return <div onClick={handleUnlockAudio} className="w-screen h-screen bg-black cursor-none" />;
   }
@@ -373,7 +347,6 @@ export default function PlayerPage() {
       onClick={handleUnlockAudio}
       className="w-screen h-screen bg-black text-white overflow-hidden relative select-none"
     >
-      {/* Contenedor con rotación soportada (0, 90, 180, 270) */}
       <div
         style={{
           transform: rotation ? `rotate(${rotation}deg)` : undefined,
@@ -385,7 +358,6 @@ export default function PlayerPage() {
         }}
         className={`flex ${isVerticalRotation ? 'flex-col' : 'flex-row'} bg-black`}
       >
-        {/* Zona de Publicidades (100% si el llamador está OFF, 72% en modo L-Bar si está ON) */}
         <main
           className={`relative bg-black flex items-center justify-center overflow-hidden ${
             callerEnabled
@@ -437,21 +409,18 @@ export default function PlayerPage() {
             />
           )}
 
-          {/* Indicador sutil si está pausado desde la Torre de Control */}
           {screen.command === 'paused' && (
             <div className="absolute top-4 left-4 bg-black/75 border border-white/15 px-3 py-1 rounded-full text-xs text-amber-300">
               ⏸ Reproducción en pausa
             </div>
           )}
 
-          {/* Indicador sutil si se cortó el Wi-Fi */}
           {!isOnline && (
             <div className="absolute bottom-3 left-3 bg-red-950/85 border border-red-500/40 px-2.5 py-1 rounded-lg text-[11px] text-red-200">
               Sin conexión · Modo caché local
             </div>
           )}
 
-          {/* Aviso discreto para habilitar audio si el llamador está activo */}
           {callerEnabled && !audioUnlocked && (
             <div className="absolute bottom-3 right-3 bg-black/80 border border-white/20 px-3 py-1.5 rounded-xl text-xs text-neutral-200 animate-pulse">
               🔊 Tocá la pantalla para activar el timbre de turnos
@@ -459,7 +428,6 @@ export default function PlayerPage() {
           )}
         </main>
 
-        {/* Columna Lateral de Turnos (L-Bar) */}
         {callerEnabled && (
           <aside
             className={`${theme.playerSidebarBg} flex flex-col justify-between p-5 transition-colors duration-300 ${
@@ -468,7 +436,6 @@ export default function PlayerPage() {
                 : `w-[28%] h-full border-l-2 ${theme.playerBorder}`
             }`}
           >
-            {/* Cabecera de Turnos */}
             <div className={`flex items-center justify-between border-b ${theme.playerBorder} pb-3`}>
               <div className="flex items-center gap-2">
                 <span className={`w-2.5 h-2.5 rounded-full ${theme.playerDot} animate-pulse`} />
@@ -483,7 +450,6 @@ export default function PlayerPage() {
               </span>
             </div>
 
-            {/* Tarjeta del Llamado Actual */}
             <div
               className={`my-auto rounded-2xl p-5 text-center transition-all duration-500 border-2 ${
                 callFlash ? theme.playerCardFlash : theme.playerCardIdle
@@ -521,7 +487,6 @@ export default function PlayerPage() {
               )}
             </div>
 
-            {/* Historial reciente de llamados */}
             <div className={`border-t ${theme.playerBorder} pt-3 space-y-2`}>
               <p
                 className={`text-[11px] font-semibold uppercase tracking-wider ${theme.playerCodeText}`}

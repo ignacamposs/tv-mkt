@@ -5,7 +5,6 @@ export interface CallerThemeConfig {
   label: string;
   description: string;
   swatches: [string, string, string];
-  // Clases para el Televisor (/player)
   playerSidebarBg: string;
   playerBorder: string;
   playerHeaderTitle: string;
@@ -20,7 +19,6 @@ export interface CallerThemeConfig {
   playerHistoryCard: string;
   playerHistoryTicket: string;
   playerHistoryDest: string;
-  // Clases para el Mostrador (/llamador)
   callerPageBg: string;
   callerCardBg: string;
   callerCardBorder: string;
